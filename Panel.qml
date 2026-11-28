@@ -402,13 +402,22 @@ Panel {
   }
 
   function setCenterHoverRevealSuppressed(value) {
-    // Installed plugins receive PluginBarApi, whose scalar state is read-only.
-    // Use its public setter; cosmetic failures must never block dismissal.
+    // Older Omarchy: public hover setter. 4.6: requestPopout / releasePopout.
+    // Either failure is cosmetic and must not block dismissal.
     try {
       if (root.bar && typeof root.bar.setCenterHoverRevealSuppressed === "function")
         root.bar.setCenterHoverRevealSuppressed(value)
     } catch (e) {
       console.warn("garden", "Could not update bar hover state:", e)
+    }
+    try {
+      if (!root.bar) return
+      if (value && typeof root.bar.requestPopout === "function")
+        root.bar.requestPopout(root.barIdentity)
+      else if (!value && typeof root.bar.releasePopout === "function")
+        root.bar.releasePopout(root.barIdentity)
+    } catch (e) {
+      console.warn("garden", "Could not update bar popout:", e)
     }
   }
 

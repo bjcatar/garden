@@ -9,7 +9,6 @@ ShellRoot {
     moduleName: "bjcatar.garden"
     foreground: "white"
     fontFamily: "monospace"
-    _setCenterHoverRevealSuppressed: value => { api._centerHoverRevealSuppressed = value }
   }
   PluginBarApi {
     id: apiB
@@ -17,7 +16,6 @@ ShellRoot {
     moduleName: "bjcatar.garden.b"
     foreground: "white"
     fontFamily: "monospace"
-    _setCenterHoverRevealSuppressed: value => { apiB._centerHoverRevealSuppressed = value }
   }
   Garden.Panel {
     id: garden
@@ -51,13 +49,73 @@ ShellRoot {
       function check(value, message) {
         if (!value) throw new Error(message)
       }
+
+      // Omarchy 4.6 dropped the hover-suppress properties. Stub whichever
+      // hooks this PluginBarApi actually declares; never declare them here.
+      var tracksHover = "_setCenterHoverRevealSuppressed" in api
+      var tracksPopout = typeof api.requestPopout === "function" && "_requestPopout" in api
+      var held = { a: false, b: false }
+      var owners = { a: null, b: null }
+
+      function installBar(apiObj, id) {
+        if ("_setCenterHoverRevealSuppressed" in apiObj) {
+          apiObj._setCenterHoverRevealSuppressed = function(value) {
+            apiObj._centerHoverRevealSuppressed = value
+            held[id] = !!value
+          }
+        }
+        if ("_requestPopout" in apiObj && typeof apiObj.requestPopout === "function") {
+          apiObj._requestPopout = function(owner) {
+            owners[id] = owner
+            held[id] = true
+            if ("activePopout" in apiObj) apiObj.activePopout = owner
+          }
+          apiObj._releasePopout = function(owner) {
+            owners[id] = owner
+            held[id] = false
+            if ("activePopout" in apiObj && apiObj.activePopout === owner)
+              apiObj.activePopout = null
+          }
+        }
+      }
+      function injectBar(apiObj, mode) {
+        if ("_setCenterHoverRevealSuppressed" in apiObj) {
+          apiObj._setCenterHoverRevealSuppressed = function(value) {
+            if (mode === "order" && value) return
+            if (mode === "order") check(!garden.opened, "Cleanup ran before hide")
+            throw new Error(mode === "order" ? "injected cleanup failure" : "injected setter failure")
+          }
+        }
+        if ("_requestPopout" in apiObj && typeof apiObj.requestPopout === "function") {
+          apiObj._requestPopout = function(owner) {
+            if (mode === "order") return
+            throw new Error("injected setter failure")
+          }
+          apiObj._releasePopout = function(owner) {
+            if (mode === "order") check(!garden.opened, "Cleanup ran before hide")
+            throw new Error(mode === "order" ? "injected cleanup failure" : "injected setter failure")
+          }
+        }
+      }
+      function barHeld(id, apiObj) {
+        if ("centerHoverRevealSuppressed" in apiObj)
+          return !!apiObj.centerHoverRevealSuppressed
+        return held[id] === true
+      }
+      installBar(api, "a")
+      installBar(apiB, "b")
+
       try {
         garden.open()
         check(garden.opened, "Did not open")
-        check(api.centerHoverRevealSuppressed, "Public setter was not used")
+        if (tracksHover || tracksPopout)
+          check(barHeld("a", api), "Public setter was not used")
+        if (tracksPopout)
+          check(owners.a === garden, "Open did not request this panel popout")
         garden.close()
         check(!garden.opened, "Did not close")
-        check(!api.centerHoverRevealSuppressed, "Bar state was not cleared")
+        if (tracksHover || tracksPopout)
+          check(!barHeld("a", api), "Bar state was not cleared")
 
         garden.toggle()
         check(garden.opened, "Toggle did not open")
@@ -76,35 +134,29 @@ ShellRoot {
         child.close()
         check(!garden.opened, "Outside-click close route did not close")
 
-        api._setCenterHoverRevealSuppressed = function(value) {
-          if (!value) {
-            check(!garden.opened, "Cleanup ran before hide")
-            throw new Error("injected cleanup failure")
-          }
-        }
+        injectBar(api, "order")
         garden.open()
         garden.close()
         check(!garden.opened, "Cleanup failure prevented closing")
 
-        api._setCenterHoverRevealSuppressed = function(value) {
-          throw new Error("injected setter failure")
-        }
+        injectBar(api, "throw")
         garden.open()
         check(garden.opened, "Setter failure prevented opening")
         garden.close()
         check(!garden.opened, "Setter failure prevented closing")
 
-        api._setCenterHoverRevealSuppressed = function(value) {
-          api._centerHoverRevealSuppressed = value
-        }
+        installBar(api, "a")
+        installBar(apiB, "b")
         garden.open()
         other.open()
         check(garden.opened && other.opened, "Both monitors should open")
         garden.close()
         check(!garden.opened, "First monitor stayed open")
         check(other.opened, "Closing one monitor closed the other")
-        check(!api.centerHoverRevealSuppressed, "Closed monitor left hover suppressed")
-        check(apiB.centerHoverRevealSuppressed, "Closing one monitor cleared the other bar")
+        if (tracksHover || tracksPopout) {
+          check(!barHeld("a", api), "Closed monitor left hover suppressed")
+          check(barHeld("b", apiB), "Closing one monitor cleared the other bar")
+        }
         other.close()
         check(!other.opened, "Other monitor stayed open before the burst")
         for (var n = 0; n < 6; n++) {
@@ -113,8 +165,10 @@ ShellRoot {
         }
         check(!garden.opened, "Rapid reopen left the panel open")
         check(!other.opened, "Rapid reopen left the other monitor open")
-        check(!api.centerHoverRevealSuppressed, "Rapid close left hover suppressed")
-        check(!apiB.centerHoverRevealSuppressed, "Rapid close left the other bar suppressed")
+        if (tracksHover || tracksPopout) {
+          check(!barHeld("a", api), "Rapid close left hover suppressed")
+          check(!barHeld("b", apiB), "Rapid close left the other bar suppressed")
+        }
 
         garden.open()
         child.contentItem[0].closeRequested()
@@ -127,10 +181,12 @@ ShellRoot {
         check(!other.opened, "Sprout toggle failed after reopen")
 
         garden.open()
-        check(api.centerHoverRevealSuppressed, "Open did not suppress hover before popout switch")
+        if (tracksHover || tracksPopout)
+          check(barHeld("a", api), "Open did not suppress hover before popout switch")
         garden.closeForPopoutSwitch()
         check(!garden.opened, "Popout switch did not close")
-        check(!api.centerHoverRevealSuppressed, "Popout switch left hover suppressed")
+        if (tracksHover || tracksPopout)
+          check(!barHeld("a", api), "Popout switch left hover suppressed")
         check(!garden.popoutSwitchClosing, "Popout switch flag stayed set")
 
         child.open = Qt.binding(function() { return garden.opened })

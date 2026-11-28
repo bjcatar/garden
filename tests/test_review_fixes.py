@@ -394,8 +394,18 @@ if (live.date !== "2026-11-28") throw new Error(live.date);
         call = bar.split("function closeForPopoutSwitch()", 1)[1].split("implicitWidth:", 1)[0]
         self.assertIn("item.closeForPopoutSwitch", call)
         self.assertNotIn("panelLoader.item.closeForPopoutSwitch()", call)
+        setter = panel.split("function setCenterHoverRevealSuppressed(value)", 1)[1].split("function moveDay", 1)[0]
+        self.assertIn('typeof root.bar.setCenterHoverRevealSuppressed === "function"', setter)
+        self.assertIn('typeof root.bar.requestPopout === "function"', setter)
+        self.assertIn("root.bar.requestPopout(root.barIdentity)", setter)
+        self.assertIn('typeof root.bar.releasePopout === "function"', setter)
+        self.assertIn("root.bar.releasePopout(root.barIdentity)", setter)
         lifecycle = (ROOT / "tests" / "qml" / "panel-lifecycle.qml").read_text(encoding="utf-8")
+        self.assertNotIn("_setCenterHoverRevealSuppressed:", lifecycle)
+        self.assertIn('"_setCenterHoverRevealSuppressed" in api', lifecycle)
+        self.assertIn('"_requestPopout" in api', lifecycle)
         self.assertIn("garden.closeForPopoutSwitch()", lifecycle)
+        self.assertIn("Popout switch did not close", lifecycle)
         self.assertIn("Popout switch left hover suppressed", lifecycle)
 
     def test_copy_says_sampled_activity(self):
