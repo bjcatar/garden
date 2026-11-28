@@ -8,8 +8,10 @@ from __future__ import annotations
 import fcntl
 import json
 import os
+import stat
 import subprocess
 import sys
+import tempfile
 import time
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -60,11 +62,31 @@ def load_state() -> Dict[str, Any]:
     return data if isinstance(data, dict) else {}
 
 
+def _private_dir(path: Path) -> None:
+    path.mkdir(parents=True, exist_ok=True)
+    os.chmod(path, 0o700)
+
+
 def atomic_replace(path: Path, text: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.tmp")
-    tmp.write_text(text, encoding="utf-8")
-    os.replace(tmp, path)
+    _private_dir(path.parent)
+    tmp = tempfile.NamedTemporaryFile(
+        mode="w",
+        encoding="utf-8",
+        dir=path.parent,
+        prefix=f".{path.name}.",
+        delete=False,
+    )
+    try:
+        os.fchmod(tmp.fileno(), 0o600)
+        tmp.write(text)
+        tmp.close()
+        os.replace(tmp.name, path)
+        os.chmod(path, 0o600)
+    finally:
+        if not tmp.closed:
+            tmp.close()
+        if os.path.exists(tmp.name):
+            os.unlink(tmp.name)
 
 
 def save_state(state: Dict[str, Any]) -> None:
@@ -190,10 +212,14 @@ def git_commit_events(repo: Path, settings: Dict[str, Any], since: str) -> List[
     return _parse_git_log(stdout, repo, emails, pattern)
 
 
+def _skipped_listing_path(rel: str) -> bool:
+    return any(part in SKIP_DIR_NAMES for part in Path(rel).parts[:-1])
+
+
 def _parse_file_listing(listing: str, repo: Path, since_ts: float) -> List[Dict[str, Any]]:
     events: List[Dict[str, Any]] = []
     for rel in listing.split("\0"):
-        if not rel:
+        if not rel or _skipped_listing_path(rel):
             continue
         path = repo / rel
         if not g.is_code_file(path):
@@ -201,6 +227,8 @@ def _parse_file_listing(listing: str, repo: Path, since_ts: float) -> List[Dict[
         try:
             st = path.lstat()
         except OSError:
+            continue
+        if not stat.S_ISREG(st.st_mode):
             continue
         if st.st_size > g.MAX_FILE_BYTES:
             continue
@@ -224,13 +252,28 @@ def file_events(repo: Path, since_ts: float) -> List[Dict[str, Any]]:
     return _parse_file_listing(stdout, repo, since_ts)
 
 
-def file_events_dir(root: Path, since_ts: float) -> List[Dict[str, Any]]:
+def file_events_dir(
+    root: Path,
+    since_ts: float,
+    *,
+    failures: Optional[List[str]] = None,
+) -> List[Dict[str, Any]]:
     events: List[Dict[str, Any]] = []
+
+    def note(path: str) -> None:
+        if failures is not None and path and path not in failures:
+            failures.append(path)
+
     try:
         root = root.resolve()
     except OSError:
+        note(str(root))
         return events
-    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+
+    def onerror(err: OSError) -> None:
+        note(str(getattr(err, "filename", None) or root))
+
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False, onerror=onerror):
         current = Path(dirpath)
         try:
             depth = len(current.relative_to(root).parts)
@@ -252,6 +295,8 @@ def file_events_dir(root: Path, since_ts: float) -> List[Dict[str, Any]]:
                 st = path.lstat()
             except OSError:
                 continue
+            if not stat.S_ISREG(st.st_mode):
+                continue
             if st.st_size > g.MAX_FILE_BYTES:
                 continue
             if st.st_mtime < since_ts:
@@ -271,47 +316,72 @@ def file_events_dir(root: Path, since_ts: float) -> List[Dict[str, Any]]:
     return events
 
 
-def agent_events(state: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], Dict[str, int]]:
+def _usage_int(value: Any) -> Optional[int]:
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, int):
+        return value if value >= 0 else None
+    if isinstance(value, str) and value.strip().isdigit():
+        return int(value.strip())
+    return None
+
+
+def agent_events(state: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], Dict[str, int], str]:
+    today = date.today().isoformat()
     prev = state.get("agentCounts") or {}
     if not isinstance(prev, dict):
         prev = {}
+    counted_on = state.get("agentCountDay")
+    if not isinstance(counted_on, str) or counted_on != today:
+        prev = {}
     now_counts: Dict[str, int] = {}
     events: List[Dict[str, Any]] = []
-    today = date.today().isoformat()
     if not USAGE_DIR.is_dir():
-        return events, now_counts
+        return events, now_counts, today
     for path in sorted(USAGE_DIR.glob("*.json")):
-        data = _read_json(path, {})
-        if not isinstance(data, dict):
-            continue
-        agent_id = str(data.get("id") or path.stem)
-        today_count = int(data.get("todayPrompts") or data.get("todaySessions") or 0)
-        for row in data.get("recentDays") or []:
-            if not isinstance(row, dict):
+        try:
+            data = _read_json(path, {})
+            if not isinstance(data, dict):
                 continue
-            if row.get("date") == today:
-                today_count = int(row.get("messageCount") or today_count or 0)
-        now_counts[agent_id] = today_count
-        before = int(prev.get(agent_id) or 0)
-        if today_count > before:
-            ts = time.time()
-            day, index = g.timestamp_slot(ts)
-            events.append({
-                "type": "agent",
-                "day": day,
-                "slot": index,
-                "agent": agent_id,
-            })
-    return events, now_counts
+            agent_id = str(data.get("id") or path.stem)
+            today_count = _usage_int(data.get("todayPrompts"))
+            if today_count is None:
+                today_count = _usage_int(data.get("todaySessions"))
+            if today_count is None:
+                today_count = 0
+            rows = data.get("recentDays")
+            if isinstance(rows, list):
+                for row in rows:
+                    if not isinstance(row, dict) or row.get("date") != today:
+                        continue
+                    counted = _usage_int(row.get("messageCount"))
+                    if counted is not None:
+                        today_count = counted
+            now_counts[agent_id] = today_count
+            before = _usage_int(prev.get(agent_id))
+            if before is None:
+                before = 0
+            if today_count > before:
+                day, index = g.timestamp_slot(time.time())
+                events.append({
+                    "type": "agent",
+                    "day": day,
+                    "slot": index,
+                    "agent": agent_id,
+                })
+        except (TypeError, ValueError, OSError):
+            continue
+    return events, now_counts, today
 
 
 def append_ledger(events: List[Dict[str, Any]]) -> None:
     if not events:
         return
-    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    _private_dir(STATE_DIR)
     with LEDGER_PATH.open("a", encoding="utf-8") as fh:
         for event in events:
             fh.write(json.dumps(event, separators=(",", ":")) + "\n")
+    os.chmod(LEDGER_PATH, 0o600)
 
 
 def load_ledger() -> List[Dict[str, Any]]:
@@ -370,6 +440,23 @@ def _active_repos(repos: List[Path], exclude: List[str]) -> List[Path]:
     return [repo for repo in repos if not muted(repo, exclude)]
 
 
+def _configured_emails(settings: Dict[str, Any]) -> List[str]:
+    raw = settings.get("authorEmails") or []
+    if not isinstance(raw, list):
+        return []
+    return [str(item).strip() for item in raw if str(item).strip()]
+
+
+def _emails_for_repo(configured: List[str], global_email: str, repo: Path) -> List[str]:
+    local = _git_config(repo, "user.email")
+    if not configured:
+        return [local] if local else []
+    lowered = {item.lower() for item in configured}
+    if global_email and lowered == {global_email.lower()} and local and local.lower() not in lowered:
+        return [*configured, local]
+    return list(configured)
+
+
 def _file_probe(settings: Dict[str, Any], repos: List[Path], since_ts: float) -> g.Probe:
     if not settings.get("sources", {}).get("files", True):
         return g.ProbeOff()
@@ -378,7 +465,7 @@ def _file_probe(settings: Dict[str, Any], repos: List[Path], since_ts: float) ->
     for repo in _active_repos(repos, exclude):
         code, stdout, failure = _git_run(repo, ["ls-files", "-oc", "--exclude-standard", "-z"], timeout=20)
         if g.process_failed(code, failure):
-            parts.append(g.ProbeFailed(events=()))
+            parts.append(g.ProbeFailed(events=(), paths=(repo_label(repo),)))
         else:
             parts.append(g.ProbeOk(events=tuple(_parse_file_listing(stdout, repo, since_ts))))
     repo_keys = {str(repo.resolve()) for repo in repos}
@@ -388,36 +475,86 @@ def _file_probe(settings: Dict[str, Any], repos: List[Path], since_ts: float) ->
         try:
             root = g.expand_root(raw, Path.home()).resolve()
         except OSError:
-            parts.append(g.ProbeFailed(events=()))
+            parts.append(g.ProbeFailed(events=(), paths=(str(raw),)))
             continue
         if str(root) in repo_keys:
             continue
-        parts.append(g.ProbeOk(events=tuple(file_events_dir(root, since_ts))))
+        failures: List[str] = []
+        walked = file_events_dir(root, since_ts, failures=failures)
+        if failures:
+            parts.append(g.ProbeFailed(
+                events=tuple(walked),
+                paths=tuple(repo_label(Path(item)) for item in failures),
+            ))
+        else:
+            parts.append(g.ProbeOk(events=tuple(walked)))
     if not parts:
         return g.ProbeOff()
     return g.combine_file_probes(parts)
 
 
 def _git_probe(settings: Dict[str, Any], repos: List[Path], today: date) -> g.Probe:
-    emails = settings.get("authorEmails") or []
-    if not emails or not settings.get("sources", {}).get("git", True):
+    if not settings.get("sources", {}).get("git", True):
         return g.ProbeOff()
     active = _active_repos(repos, settings.get("excludeRepos") or [])
     if not active:
         return g.ProbeOff()
+    configured = _configured_emails(settings)
+    global_email = _git_config(None, "user.email")
     since = (today - timedelta(days=364)).isoformat()
     pattern = settings.get("ignoreSubject") or g.DEFAULT_IGNORE_SUBJECT
     ok = True
+    saw_email = False
     events: List[Dict[str, Any]] = []
     for repo in active:
+        emails = _emails_for_repo(configured, global_email, repo)
+        if not emails:
+            continue
+        saw_email = True
         code, stdout, failure = _git_run(repo, _git_log_args(since))
         if g.process_failed(code, failure):
             ok = False
             continue
         events.extend(_parse_git_log(stdout, repo, emails, pattern))
+    if not saw_email:
+        return g.ProbeOff()
     if ok:
         return g.ProbeOk(events=tuple(events))
     return g.ProbeFailed(events=tuple(events))
+
+
+def _event_muted(event: Dict[str, Any], repos: List[Path], exclude: List[str]) -> bool:
+    if not exclude:
+        return False
+    repo = event.get("repo")
+    if not isinstance(repo, str) or not repo:
+        return False
+    if g.repo_muted(repo, repo, Path(repo).name, exclude):
+        return True
+    for path in repos:
+        if repo in (repo_label(path), str(path), path.name) and muted(path, exclude):
+            return True
+    return False
+
+
+def _visible_events(
+    events: List[Dict[str, Any]],
+    repos: List[Path],
+    exclude: List[str],
+    start: date,
+) -> List[Dict[str, Any]]:
+    start_iso = start.isoformat()
+    kept: List[Dict[str, Any]] = []
+    for event in events:
+        if not isinstance(event, dict):
+            continue
+        day = event.get("day")
+        if not isinstance(day, str) or day < start_iso:
+            continue
+        if _event_muted(event, repos, exclude):
+            continue
+        kept.append(event)
+    return kept
 
 
 def build_heatmap(
@@ -430,13 +567,16 @@ def build_heatmap(
     start = today - timedelta(days=364)
     if events is None:
         events = load_ledger()
+    raw_exclude = settings.get("excludeRepos") or []
+    exclude = [str(item) for item in raw_exclude] if isinstance(raw_exclude, list) else []
+    visible = _visible_events(events, repos, exclude, start)
     parsed = state if isinstance(state, g.ScanState) else g.parse_scan_state(state if isinstance(state, dict) else None)
-    covered = g.cover_days(events, parsed, start, today)
+    covered = g.cover_days(visible, parsed, start, today)
     days_out = {iso: day.as_heatmap_day() for iso, day in covered.items()}
     today_iso = today.isoformat()
     today_row = days_out.get(today_iso) or {}
-    total_slots = sum(int(row.get("slots") or 0) for row in days_out.values())
-    active_days = sum(1 for row in days_out.values() if int(row.get("slots") or 0) > 0)
+    total_slots = sum(int(row.get("observedSlots") or 0) for row in days_out.values())
+    active_days = sum(1 for row in days_out.values() if int(row.get("observedSlots") or 0) > 0)
     review_rows = [
         {"day": day.day, "slots": set(day.observed_slot_indexes)}
         for day in covered.values()
@@ -448,7 +588,7 @@ def build_heatmap(
         for iso, row in days_out.items()
         if isinstance(row, dict) and isinstance(row.get("coverage"), str)
     }
-    activity = g.summarize_activity(load_ledger_events(start), today, coverage)
+    activity = g.summarize_activity(visible, today, coverage)
     return {
         "generatedAt": datetime.now().isoformat(timespec="seconds"),
         "range": {"start": start.isoformat(), "end": today_iso},
@@ -464,12 +604,13 @@ def build_heatmap(
         "yearNote": g.year_square_note(days_out),
         "activity": activity,
         "scanStatus": g.scan_status_text(parsed, enabled),
+        "fileFailures": list(parsed.file_failures),
         "timerEnabled": enabled,
     }
 
 
 def scan() -> Dict[str, Any]:
-    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    _private_dir(STATE_DIR)
     settings = load_settings()
     if not SETTINGS_PATH.is_file():
         save_settings(settings)
@@ -483,8 +624,8 @@ def scan() -> Dict[str, Any]:
     files = _file_probe(settings, repos, file_since)
     git = _git_probe(settings, repos, today)
     if settings.get("sources", {}).get("agents"):
-        rows, counts = agent_events(raw_state)
-        agents = g.ProbeOk(events=tuple(rows), agent_counts=counts)
+        rows, counts, count_day = agent_events(raw_state)
+        agents = g.ProbeOk(events=tuple(rows), agent_counts=counts, agent_count_day=count_day)
     else:
         agents = g.ProbeOff()
     ledger = load_ledger()
@@ -498,8 +639,9 @@ def scan() -> Dict[str, Any]:
 
 
 def with_lock(fn):
-    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    _private_dir(STATE_DIR)
     with LOCK_PATH.open("a+") as fh:
+        os.chmod(LOCK_PATH, 0o600)
         fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
         return fn()
 
@@ -530,9 +672,37 @@ def _print_sheet(result: str, token: str, sheet: Dict[str, Any]) -> None:
         "openRepos": sheet["openRepos"],
         "subject": sheet["subject"],
         "hardSkipNote": sheet["hardSkipNote"],
+        "authorEmails": sheet["authorEmails"],
     }
     sys.stdout.write(json.dumps(payload, separators=(",", ":")) + "\n")
     sys.stdout.flush()
+
+
+def _detected_author_emails(settings: Dict[str, Any]) -> List[str]:
+    configured = _configured_emails(settings)
+    global_email = _git_config(None, "user.email")
+    found: List[str] = []
+    seen: Set[str] = set()
+
+    def add(email: str) -> None:
+        text = email.strip()
+        key = text.lower()
+        if not text or key in seen:
+            return
+        seen.add(key)
+        found.append(text)
+
+    repos = discover_repos(settings.get("roots") or [])
+    if repos:
+        for repo in repos:
+            for email in _emails_for_repo(configured, global_email, repo):
+                add(email)
+        return found
+    for email in configured:
+        add(email)
+    if not configured and global_email:
+        add(global_email)
+    return found
 
 
 def _sheet(settings: Dict[str, Any], *, force_offers: bool) -> Dict[str, Any]:
@@ -542,6 +712,7 @@ def _sheet(settings: Dict[str, Any], *, force_offers: bool) -> Dict[str, Any]:
         _read_manifest(),
         home=Path.home(),
         force_offers=force_offers,
+        author_emails=_detected_author_emails(settings),
     )
 
 
@@ -625,7 +796,10 @@ def install_timer(dest: Optional[Path] = None, run_systemctl: bool = True) -> in
         if not body.is_file():
             print("missing-unit", body)
             return 1
-        (dest_dir / name).write_text(body.read_text(encoding="utf-8"), encoding="utf-8")
+        text = body.read_text(encoding="utf-8")
+        if name == "garden-scan.service":
+            text = text.replace("%h/.config/omarchy/plugins/bjcatar.garden", str(PLUGIN_ROOT))
+        (dest_dir / name).write_text(text, encoding="utf-8")
     if run_systemctl:
         if not _systemctl_user("daemon-reload"):
             print("systemctl-failed", "daemon-reload")

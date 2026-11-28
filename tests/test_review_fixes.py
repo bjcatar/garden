@@ -1,0 +1,333 @@
+"""Behavior the privacy review required from the scanner. Temp dirs only."""
+from __future__ import annotations
+
+import importlib.machinery
+import importlib.util
+import json
+import os
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+from datetime import date, datetime
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+BIN = ROOT / "bin"
+sys.path.insert(0, str(BIN))
+import garden_lib as g  # noqa: E402
+
+
+def load_scan():
+    path = BIN / "garden-scan"
+    loader = importlib.machinery.SourceFileLoader("garden_scan_review", str(path))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+scan = load_scan()
+
+
+def git(cwd: Path, *args: str) -> str:
+    result = subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True, text=True)
+    return result.stdout
+
+
+def init_repo(path: Path, email: str = "me@x.com") -> Path:
+    path.mkdir(parents=True, exist_ok=True)
+    git(path, "init", "-b", "main")
+    git(path, "config", "user.email", email)
+    git(path, "config", "user.name", "Test")
+    return path
+
+
+class HeatmapMuteTests(unittest.TestCase):
+    def test_muted_repo_leaves_the_year_the_week_and_the_totals(self):
+        today = date.today().isoformat()
+        events = [
+            {"type": "file", "day": today, "slot": 10, "repo": "~/Projects/secret", "path": "a.py"},
+            {"type": "file", "day": today, "slot": 12, "repo": "~/Projects/garden", "path": "b.py"},
+            {"type": "git", "day": today, "slot": 14, "hash": "abc", "repo": "~/Projects/secret", "subject": "quiet"},
+        ]
+        scan.timer_enabled = lambda: False
+        snap = scan.build_heatmap(
+            {"roots": [], "excludeRepos": ["~/Projects/secret"], "sources": {}, "slotMinutes": 30},
+            {},
+            [],
+            events,
+        )
+        day = snap["days"][today]
+        self.assertEqual(day["observedSlots"], 1)
+        self.assertEqual(day["observedSlotIndexes"], [12])
+        self.assertNotIn(10, day["slotIndexes"])
+        self.assertEqual(snap["totalSlots"], 1)
+        self.assertEqual(snap["activeDays"], 1)
+        self.assertEqual([row["name"] for row in snap["activity"]["projects"]], ["~/Projects/garden"])
+        note = snap["activity"]["week"]["markdown"]
+        self.assertNotIn("secret", note)
+        self.assertNotIn("secret", snap["activity"]["week"]["resume"])
+        self.assertIn("garden", note)
+
+    def test_git_only_slots_do_not_count_as_observed_totals(self):
+        today = date.today().isoformat()
+        events = [{
+            "type": "git", "day": today, "slot": 10, "hash": "abc",
+            "repo": "~/Projects/garden", "subject": "edit",
+        }]
+        scan.timer_enabled = lambda: False
+        snap = scan.build_heatmap(
+            {"roots": [], "excludeRepos": [], "sources": {}, "slotMinutes": 30},
+            {},
+            [],
+            events,
+        )
+        day = snap["days"][today]
+        self.assertEqual(day["slots"], 1)
+        self.assertEqual(day["slotIndexes"], [10])
+        self.assertEqual(day["observedSlots"], 0)
+        self.assertEqual(day["observedSlotIndexes"], [])
+        self.assertEqual(snap["totalSlots"], 0)
+        self.assertEqual(snap["activeDays"], 0)
+
+
+class FileProbeTests(unittest.TestCase):
+    def test_one_repo_ls_files_failure_keeps_the_other_and_names_the_path(self):
+        with tempfile.TemporaryDirectory() as raw:
+            home = Path(raw)
+            good = init_repo(home / "good")
+            bad = init_repo(home / "bad")
+            (good / "a.py").write_text("a\n", encoding="utf-8")
+            (bad / "b.py").write_text("b\n", encoding="utf-8")
+            real = scan._git_run
+
+            def fake(repo, args, timeout=20):
+                if Path(repo) == bad and args and args[0] == "ls-files":
+                    return 1, "", None
+                return real(repo, args, timeout)
+
+            scan._git_run = fake
+            try:
+                probe = scan._file_probe(
+                    {"roots": [], "excludeRepos": [], "sources": {"files": True}},
+                    [good, bad],
+                    0,
+                )
+            finally:
+                scan._git_run = real
+        self.assertIsInstance(probe, g.ProbeOk)
+        self.assertEqual(probe.paths, (scan.repo_label(bad),))
+        paths = {event["path"] for event in probe.events}
+        self.assertIn("a.py", paths)
+        self.assertNotIn("b.py", paths)
+        now = datetime(2026, 10, 21, 9, 0).timestamp()
+        plan = g.plan_scan(
+            g.parse_scan_state(None), [], probe, g.ProbeOff(), g.ProbeOff(),
+            now, datetime(2026, 10, 21, 0, 0).timestamp(),
+        )
+        self.assertEqual(plan.state.file_cursor, now)
+        self.assertEqual(plan.state.file_failures, (scan.repo_label(bad),))
+        self.assertIn(f"Files failed in {scan.repo_label(bad)}.", g.scan_status_text(plan.state, False))
+
+    def test_every_failed_root_does_not_advance_the_cursor(self):
+        now = datetime(2026, 10, 20, 15, 0).timestamp()
+        plan = g.plan_scan(
+            g.parse_scan_state(None), [],
+            g.ProbeFailed(events=(), paths=("~/Projects/bad",)),
+            g.ProbeOff(), g.ProbeOff(),
+            now, datetime(2026, 10, 20, 0, 0).timestamp(),
+        )
+        self.assertEqual(plan.state.file_cursor, 0)
+        self.assertEqual(plan.state.file_failures, ("~/Projects/bad",))
+        text = g.scan_status_text(plan.state, True)
+        self.assertIn("Files failed in ~/Projects/bad.", text)
+        self.assertIn("No successful file scan yet.", text)
+
+    def test_unreadable_tree_fails_that_root(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw) / "tree"
+            root.mkdir()
+            (root / "app.py").write_text("print(1)\n", encoding="utf-8")
+            secret = root / "secret"
+            secret.mkdir()
+            (secret / "hid.py").write_text("x\n", encoding="utf-8")
+            os.chmod(secret, 0)
+            try:
+                failures: list[str] = []
+                events = scan.file_events_dir(root, 0, failures=failures)
+                self.assertTrue(any(event["path"].endswith("app.py") for event in events))
+                self.assertFalse(any("hid.py" in event["path"] for event in events))
+                self.assertTrue(any(path.endswith("secret") for path in failures))
+                orig_validate, orig_expand = g.validate_root, g.expand_root
+                g.validate_root = lambda raw_root: True
+                g.expand_root = lambda raw_root, home: Path(raw_root)
+                try:
+                    probe = scan._file_probe(
+                        {"roots": [str(root)], "sources": {"files": True}, "excludeRepos": []},
+                        [],
+                        0,
+                    )
+                finally:
+                    g.validate_root = orig_validate
+                    g.expand_root = orig_expand
+                self.assertIsInstance(probe, g.ProbeFailed)
+                self.assertTrue(any(path.endswith("secret") for path in probe.paths))
+            finally:
+                os.chmod(secret, 0o700)
+
+    def test_tracked_skip_dir_and_symlink_do_not_count(self):
+        with tempfile.TemporaryDirectory() as raw:
+            repo = init_repo(Path(raw) / "work")
+            (repo / "src.py").write_text("y\n", encoding="utf-8")
+            (repo / "dist").mkdir()
+            (repo / "dist" / "built.js").write_text("x\n", encoding="utf-8")
+            (repo / "link.py").symlink_to("src.py")
+            git(repo, "add", "-f", "src.py", "dist/built.js", "link.py")
+            git(repo, "commit", "-m", "assets")
+            events = scan.file_events(repo, 0)
+        paths = {event["path"] for event in events}
+        self.assertIn("src.py", paths)
+        self.assertNotIn("dist/built.js", paths)
+        self.assertNotIn("link.py", paths)
+
+
+class StateFileTests(unittest.TestCase):
+    def test_state_files_are_private_and_tempfiles_are_unique(self):
+        with tempfile.TemporaryDirectory() as raw:
+            state = Path(raw) / "garden"
+            scan.STATE_DIR = state
+            scan.LEDGER_PATH = state / "ledger.jsonl"
+            scan.LOCK_PATH = state / "scan.lock"
+            target = state / "settings.json"
+            names: list[str] = []
+            real = os.replace
+
+            def capture(src, dst):
+                names.append(os.path.basename(src))
+                return real(src, dst)
+
+            os.replace = capture
+            try:
+                scan.atomic_replace(target, "one\n")
+                scan.atomic_replace(target, "two\n")
+            finally:
+                os.replace = real
+            self.assertEqual(target.read_text(encoding="utf-8"), "two\n")
+            self.assertEqual(stat.S_IMODE(state.stat().st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o600)
+            self.assertEqual(len(names), 2)
+            self.assertNotEqual(names[0], names[1])
+            self.assertNotEqual(names[0], ".settings.json.tmp")
+            self.assertEqual(list(state.glob(".*")), [])
+            scan.append_ledger([{"type": "file", "day": "2026-11-28", "slot": 1, "repo": "g", "path": "a.py"}])
+            self.assertEqual(stat.S_IMODE(scan.LEDGER_PATH.stat().st_mode), 0o600)
+            scan.with_lock(lambda: None)
+            self.assertEqual(stat.S_IMODE(scan.LOCK_PATH.stat().st_mode), 0o600)
+
+
+class AgentSourceTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.usage = Path(self._tmp.name) / "usage"
+        self.usage.mkdir()
+        self.scan_date = scan.date
+        self.today = date(2026, 11, 28)
+
+        class FrozenDate(date):
+            @classmethod
+            def today(cls):
+                return date(2026, 11, 28)
+
+        scan.date = FrozenDate
+        scan.USAGE_DIR = self.usage
+
+    def tearDown(self):
+        scan.date = self.scan_date
+        self._tmp.cleanup()
+
+    def _write(self, name: str, payload: object) -> None:
+        (self.usage / name).write_text(json.dumps(payload), encoding="utf-8")
+
+    def test_midnight_resets_the_baseline(self):
+        self._write("bot.json", {
+            "id": "bot",
+            "recentDays": [{"date": "2026-11-28", "messageCount": 2}],
+        })
+        events, counts, day = scan.agent_events({
+            "agentCounts": {"bot": 9},
+            "agentCountDay": "2026-11-27",
+        })
+        self.assertEqual(day, "2026-11-28")
+        self.assertEqual(counts["bot"], 2)
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0]["type"], "agent")
+        self.assertEqual(events[0]["agent"], "bot")
+        again, later, _day = scan.agent_events({
+            "agentCounts": counts,
+            "agentCountDay": day,
+        })
+        self.assertEqual(again, [])
+        self.assertEqual(later["bot"], 2)
+
+    def test_malformed_usage_does_not_abort_the_scan(self):
+        self._write("bad.json", {"id": "bad", "todayPrompts": {"nope": True}, "recentDays": "nope"})
+        self._write("worse.json", {"id": "worse", "todayPrompts": "nope"})
+        self._write("good.json", {
+            "id": "good",
+            "recentDays": [{"date": "2026-11-28", "messageCount": 1}],
+        })
+        events, counts, day = scan.agent_events({"agentCounts": {"good": "yesterday"}})
+        self.assertEqual(day, "2026-11-28")
+        self.assertEqual(counts.get("good"), 1)
+        self.assertEqual(counts.get("worse"), 0)
+        self.assertEqual([event["agent"] for event in events], ["good"])
+        probe = g.ProbeOk(events=tuple(events), agent_counts=counts, agent_count_day=day)
+        plan = g.plan_scan(
+            g.parse_scan_state(None), [], g.ProbeOff(), g.ProbeOff(), probe,
+            datetime(2026, 11, 28, 9, 0).timestamp(),
+            datetime(2026, 11, 28, 0, 0).timestamp(),
+        )
+        stored = g.parse_scan_state(plan.state.to_json())
+        self.assertEqual(stored.agent_count_day, "2026-11-28")
+        self.assertEqual(dict(stored.agent_counts), {"bad": 0, "good": 1, "worse": 0})
+
+
+class AuthorEmailTests(unittest.TestCase):
+    def test_repo_email_counts_when_the_list_is_only_the_global_address(self):
+        with tempfile.TemporaryDirectory() as raw:
+            repo = init_repo(Path(raw) / "work", email="work@x.com")
+            (repo / "a.py").write_text("x\n", encoding="utf-8")
+            git(repo, "add", "a.py")
+            git(repo, "commit", "-m", "local identity")
+            real = scan._git_config
+
+            def fake(repo_arg, key):
+                if repo_arg is None and key == "user.email":
+                    return "home@x.com"
+                return real(repo_arg, key)
+
+            scan._git_config = fake
+            try:
+                auto = g.normalize_settings({"authorEmails": ["home@x.com"], "sources": {"git": True}})
+                counted = scan._git_probe(auto, [repo], date.today())
+                chosen = g.normalize_settings({"authorEmails": ["other@x.com"], "sources": {"git": True}})
+                skipped = scan._git_probe(chosen, [repo], date.today())
+            finally:
+                scan._git_config = real
+        self.assertTrue(counted.events)
+        self.assertEqual(counted.events[0]["type"], "git")
+        self.assertEqual(skipped.events, ())
+        sheet = g.settings_sheet(
+            auto, [], {"version": "0.3.2"}, home=Path(raw),
+            author_emails=["home@x.com", "work@x.com"],
+        )
+        self.assertEqual(sheet["authorEmails"], ["home@x.com", "work@x.com"])
+        panel = (ROOT / "Panel.qml").read_text(encoding="utf-8")
+        self.assertIn("Commit emails:", panel)
+        self.assertIn("observedSlotIndexes", panel)
+
+
+if __name__ == "__main__":
+    unittest.main()
