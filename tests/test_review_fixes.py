@@ -407,6 +407,8 @@ if (live.date !== "2026-11-28") throw new Error(live.date);
         self.assertIn("garden.closeForPopoutSwitch()", lifecycle)
         self.assertIn("Popout switch did not close", lifecycle)
         self.assertIn("Popout switch left hover suppressed", lifecycle)
+        self.assertNotIn("contentItem[0].closeRequested()", lifecycle)
+        self.assertIn('typeof node.closeRequested === "function"', lifecycle)
 
     def test_copy_says_sampled_activity(self):
         for name in ("BarWidget.qml", "Panel.qml", "manifest.json"):

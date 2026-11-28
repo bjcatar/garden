@@ -102,6 +102,44 @@ ShellRoot {
           return !!apiObj.centerHoverRevealSuppressed
         return held[id] === true
       }
+      // 4.6 wraps card content in a Loader, so contentItem[0] is not the
+      // key catcher. Walk until closeRequested is actually a function.
+      function findCloseRequested(rootNode) {
+        var seen = []
+        function walk(node, depth) {
+          if (!node || depth > 16) return null
+          for (var s = 0; s < seen.length; s++) if (seen[s] === node) return null
+          seen.push(node)
+          if (typeof node.closeRequested === "function") return node
+          if (node.item) {
+            var loaded = walk(node.item, depth + 1)
+            if (loaded) return loaded
+          }
+          var groups = []
+          if (node.contentItem) groups.push(node.contentItem)
+          if (node.children) groups.push(node.children)
+          for (var g = 0; g < groups.length; g++) {
+            var list = groups[g]
+            if (!list) continue
+            if (list.length === undefined) {
+              var one = walk(list, depth + 1)
+              if (one) return one
+              continue
+            }
+            for (var i = 0; i < list.length; i++) {
+              var found = walk(list[i], depth + 1)
+              if (found) return found
+            }
+          }
+          return null
+        }
+        return walk(rootNode, 0)
+      }
+      function requestKeyClose(window) {
+        var catcher = findCloseRequested(window)
+        check(catcher, "Key catcher was not in the panel tree")
+        catcher.closeRequested()
+      }
       installBar(api, "a")
       installBar(apiB, "b")
 
@@ -127,7 +165,7 @@ ShellRoot {
         for (var i = 0; i < garden.data.length; i++) {
           if ("focusPrimed" in garden.data[i]) child = garden.data[i]
         }
-        child.contentItem[0].closeRequested()
+        requestKeyClose(child)
         check(!garden.opened, "Key catcher dismissal did not close")
 
         garden.open()
@@ -171,7 +209,7 @@ ShellRoot {
         }
 
         garden.open()
-        child.contentItem[0].closeRequested()
+        requestKeyClose(child)
         check(!garden.opened, "Escape route failed after reopen")
         garden.open()
         child.close()
