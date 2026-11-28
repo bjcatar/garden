@@ -58,6 +58,7 @@ Panel {
   property bool resumeCopied: false
   property string selectedProject: ""
   property bool yearPlaced: false
+  property bool popoutSwitchClosing: false
 
   onPanelViewChanged: {
     weekCopied = false
@@ -138,11 +139,11 @@ Panel {
     if (coverage === "unknown" || coverage === "gap")
       return colorForSlots(0, "unknown")
     if ((day.observedSlots || 0) > 0) return colorForSlots(day.observedSlots, "observed")
-    if (coverage === "sampled") return colorForSlots(0, "unknown")
+    if (coverage === "sampled") return colorForSlots(0, "blank")
     if ((day.commits || 0) > 0 || coverage === "git-history-only") return colorForSlots(1, "git-history-only")
     if (coverage && coverage !== "observed" && coverage !== "git-history-only" && coverage !== "empty")
       return colorForSlots(0, "unknown")
-    return colorForSlots(0, "observed")
+    return colorForSlots(0, "blank")
   }
 
   onOpenedChanged: {
@@ -165,6 +166,7 @@ Panel {
       resumeCopied = false
       settingsOpen = false
       if (rootField) rootField.focus = false
+      setCenterHoverRevealSuppressed(false)
     }
   }
 
@@ -180,25 +182,27 @@ Panel {
     }
   }
 
-  readonly property string todayIso: {
-    var _ = dataRev
-    if (snapshot.today && snapshot.today.date) return snapshot.today.date
-    if (snapshot.range && snapshot.range.end) return snapshot.range.end
-    var n = new Date()
-    return n.getFullYear() + "-" + Heatmap.pad2(n.getMonth() + 1) + "-" + Heatmap.pad2(n.getDate())
+  function localTodayIso() {
+    return Heatmap.isoLocal(new Date())
   }
+
+  readonly property var todayView: {
+    var _ = dataRev
+    var scanned = (snapshot.today && snapshot.today.date) ? snapshot.today.date : ""
+    var headline = (snapshot.today && snapshot.today.headline) ? snapshot.today.headline : ""
+    var rangeEnd = (snapshot.range && snapshot.range.end) ? snapshot.range.end : ""
+    return Heatmap.todayView(scanned, localTodayIso(), headline, rangeEnd)
+  }
+  readonly property string todayIso: todayView.date || localTodayIso()
   readonly property int todaySlots: {
     var _ = dataRev
+    if (!todayView.current) return 0
     var row = (snapshot.days && snapshot.days[todayIso]) || snapshot.today || {}
     if (row.observedSlots !== undefined) return row.observedSlots || 0
     if (row.coverage === "git-history-only") return 0
     return row.slots || 0
   }
-  readonly property string todayHeadline: {
-    var _ = dataRev
-    var today = snapshot.today
-    return (today && today.headline) ? today.headline : ""
-  }
+  readonly property string todayHeadline: todayView.headline || ""
   readonly property int totalSlots: snapshot.totalSlots || 0
   readonly property int activeDays: snapshot.activeDays || 0
   readonly property string yearNote: {
@@ -207,7 +211,7 @@ Panel {
     if (typeof note === "string") return note
     var days = snapshot && snapshot.days
     if (!days || Object.keys(days).length === 0)
-      return "A filled square is a half-hour with a file change on this machine. Dim days were not sampled, or had no file change."
+      return "A filled square is a half-hour with a file change on this machine. A pale square was sampled and had no file change. Dim days were not sampled."
     return ""
   }
   readonly property var selectedDay: (snapshot.days && selectedDate) ? snapshot.days[selectedDate] : null
@@ -217,9 +221,17 @@ Panel {
   readonly property int labelW: 26
   readonly property int monthH: 14
 
+  function dayOutline(day) {
+    if (!day || !day.inRange) return false
+    if (day.paint === "blank" || day.coverage === "sampled" || day.paint === "pale") return false
+    return day.paint === "dim" || day.coverage === "unknown" || day.coverage === "gap"
+  }
+
   function colorForSlots(slots, coverage) {
-    if (coverage === "unknown")
-      return Qt.rgba(contentForeground.r, contentForeground.g, contentForeground.b, 0.16)
+    if (coverage === "unknown" || coverage === "gap")
+      return Qt.rgba(contentForeground.r, contentForeground.g, contentForeground.b, 0.08)
+    if (coverage === "blank")
+      return Qt.rgba(contentForeground.r, contentForeground.g, contentForeground.b, 0.22)
     var level = Heatmap.dayLevel(slots)
     if (level <= 0)
       return Qt.rgba(contentForeground.r, contentForeground.g, contentForeground.b, 0.22)
@@ -370,6 +382,12 @@ Panel {
     root.controller.hide()
     if (rootField) rootField.focus = false
     setCenterHoverRevealSuppressed(false)
+  }
+
+  function closeForPopoutSwitch() {
+    root.popoutSwitchClosing = true
+    root.close()
+    root.popoutSwitchClosing = false
   }
 
   function toggle() {
@@ -536,14 +554,11 @@ Panel {
               width: parent.width - refreshBtn.implicitWidth - parent.spacing
               text: {
                 if (scanProc.running) return "Scanning this machine…"
-                var today = root.snapshot.today
-                var headline = today ? today.headline : ""
-                if (headline) return headline
-                var h = Heatmap.hoursActive(root.todaySlots)
-                if (h <= 0) return "This Omarchy box is waiting for you"
-                if (h === 0.5) return "You built a half hour here today"
-                if (h === 1) return "You built 1 hour here today"
-                return "You built " + h + " hours here today"
+                if (root.todayHeadline) return root.todayHeadline
+                var n = root.todaySlots
+                if (n <= 0) return "No file changes in the sampled window today"
+                if (n === 1) return "1 half-hour sampled on this machine today"
+                return n + " half-hours sampled on this machine today"
               }
               color: root.contentForeground
               font.family: root.contentFontFamily
@@ -582,6 +597,17 @@ Panel {
             visible: root.scanHint !== ""
             width: parent.width - parent.leftPadding - parent.rightPadding
             text: root.scanHint
+            color: root.dim
+            wrapMode: Text.WordWrap
+            font.pixelSize: Style.font.caption
+            font.family: root.contentFontFamily
+          }
+
+          Text {
+            visible: !root.settingsOpen && (root.snapshot.fileFailures || []).length > 0
+            width: parent.width - parent.leftPadding - parent.rightPadding
+            textFormat: Text.PlainText
+            text: "Files failed in " + (root.snapshot.fileFailures || []).join(", ")
             color: root.dim
             wrapMode: Text.WordWrap
             font.pixelSize: Style.font.caption
@@ -782,6 +808,8 @@ Panel {
                     height: 18
                     radius: 2
                     color: root.weekDayColor(modelData)
+                    border.width: (modelData.coverage === "unknown" || modelData.coverage === "gap") ? 1 : 0
+                    border.color: root.dim
                     MouseArea {
                       anchors.fill: parent
                       enabled: !modelData.future
@@ -1052,12 +1080,19 @@ Panel {
                               if (!modelData.inRange) return "transparent"
                               if (modelData.paint === "pale" || modelData.coverage === "git-history-only")
                                 return root.colorForSlots(modelData.slots || 0, "git-history-only")
-                              if (modelData.paint === "dim" || modelData.coverage === "unknown")
+                              if (modelData.paint === "blank" || (modelData.coverage === "sampled" && !(modelData.observedSlots > 0)))
+                                return root.colorForSlots(0, "blank")
+                              if (modelData.paint === "dim" || modelData.coverage === "unknown" || modelData.coverage === "gap")
                                 return root.colorForSlots(0, "unknown")
                               return root.colorForSlots(modelData.observedSlots || 0, "observed")
                             }
-                            border.width: modelData.date === root.todayIso ? 2 : (root.selectedDate === modelData.date ? 1 : 0)
-                            border.color: root.accent
+                            border.width: {
+                              if (!modelData.inRange) return 0
+                              if (modelData.date === root.todayIso) return 2
+                              if (root.selectedDate === modelData.date) return 1
+                              return root.dayOutline(modelData) ? 1 : 0
+                            }
+                            border.color: (root.dayOutline(modelData) && modelData.date !== root.todayIso && root.selectedDate !== modelData.date) ? root.dim : root.accent
                             opacity: modelData.inRange ? 1 : 0
                             MouseArea {
                               anchors.fill: parent
@@ -1114,7 +1149,7 @@ Panel {
                     width: root.cell
                     height: root.cell
                     radius: 2
-                    color: root.colorForSlots(index === 0 ? 0 : (index === 1 ? 1 : (index === 2 ? 3 : (index === 3 ? 6 : 10))), "observed")
+                    color: index === 0 ? root.colorForSlots(0, "blank") : root.colorForSlots(index === 1 ? 1 : (index === 2 ? 3 : (index === 3 ? 6 : 10)), "observed")
                   }
                 }
                 Text { text: "More"; color: root.dim; font.pixelSize: 10; font.family: root.contentFontFamily }

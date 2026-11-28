@@ -22,11 +22,10 @@ BarWidget {
     var item = panelLoader.item
     var headline = item ? item.todayHeadline : ""
     if (headline) return headline
-    var h = root.todaySlots * 0.5
-    if (h <= 0) return "This Omarchy box is waiting"
-    if (h === 0.5) return "A half hour on this machine today"
-    if (h === 1) return "1 hour built on this machine today"
-    return h + " hours built on this machine today"
+    var slots = root.todaySlots
+    if (slots <= 0) return "No file changes in the sampled window today"
+    if (slots === 1) return "1 half-hour sampled on this machine today"
+    return slots + " half-hours sampled on this machine today"
   }
 
   function injectPanel() {
@@ -62,7 +61,10 @@ BarWidget {
   function open() { if (panelLoader.item && panelLoader.item.open) panelLoader.item.open() }
   function close() { if (panelLoader.item && panelLoader.item.close) panelLoader.item.close() }
   readonly property bool popoutSwitchClosing: panelLoader.item ? panelLoader.item.popoutSwitchClosing === true : false
-  function closeForPopoutSwitch() { if (panelLoader.item) panelLoader.item.closeForPopoutSwitch() }
+  function closeForPopoutSwitch() {
+    var item = panelLoader.item
+    if (item && item.closeForPopoutSwitch) item.closeForPopoutSwitch()
+  }
 
   implicitWidth: button.implicitWidth
   implicitHeight: button.implicitHeight

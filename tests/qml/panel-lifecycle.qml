@@ -126,6 +126,13 @@ ShellRoot {
         other.toggle()
         check(!other.opened, "Sprout toggle failed after reopen")
 
+        garden.open()
+        check(api.centerHoverRevealSuppressed, "Open did not suppress hover before popout switch")
+        garden.closeForPopoutSwitch()
+        check(!garden.opened, "Popout switch did not close")
+        check(!api.centerHoverRevealSuppressed, "Popout switch left hover suppressed")
+        check(!garden.popoutSwitchClosing, "Popout switch flag stayed set")
+
         child.open = Qt.binding(function() { return garden.opened })
         otherWindow.open = Qt.binding(function() { return other.opened })
         check(!child.open, "KeyboardPanel stayed open after dismiss")

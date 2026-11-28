@@ -13,7 +13,7 @@
   },
   "barWidget": {
     "displayName": "Garden",
-    "description": "Hours built on this PC. Click the sprout for the year.",
+    "description": "Half-hours sampled on this PC. Click the sprout for the year.",
     "category": "Info",
     "aliases": ["garden", "activity", "heatmap", "git", "coding"],
     "allowMultiple": false,

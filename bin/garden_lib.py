@@ -1354,7 +1354,7 @@ class DayCoverage:
     by_slot: dict[str, Any]
     intervals: tuple[tuple[float, float], ...]
     read_at: float | None
-    paint: Literal["dim", "pale", "lit"]
+    paint: Literal["dim", "pale", "lit", "blank"]
     label: str
     headline: str
 
@@ -1704,11 +1704,13 @@ def _day_headline(coverage: str, observed: int) -> str:
     return f"{observed} half-hours sampled on this machine today"
 
 
-def _paint(coverage: str, observed: int) -> Literal["dim", "pale", "lit"]:
+def _paint(coverage: str, observed: int) -> Literal["dim", "pale", "lit", "blank"]:
     if coverage == "git-history-only":
         return "pale"
     if coverage == "sampled" and observed > 0:
         return "lit"
+    if coverage == "sampled":
+        return "blank"
     return "dim"
 
 
@@ -1838,7 +1840,8 @@ def scan_status_text(state: ScanState, timer_enabled: bool) -> str:
 
 YEAR_SQUARE_NOTE = (
     "A filled square is a half-hour with a file change on this machine. "
-    "Dim days were not sampled, or had no file change."
+    "A pale square was sampled and had no file change. "
+    "Dim days were not sampled."
 )
 _EARLY_YEAR_DAYS = 2
 

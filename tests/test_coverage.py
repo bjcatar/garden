@@ -118,7 +118,7 @@ class CoverageTests(unittest.TestCase):
         assert sunday.label == "Sunday, Oct 18, 2026 · not monitored yet"
         assert tuesday.coverage == "sampled"
         assert tuesday.observed_slots == 0
-        assert tuesday.paint == "dim"
+        assert tuesday.paint == "blank"
         assert tuesday.intervals == (
             (datetime(2026, 10, 20, 0, 0).timestamp(), datetime(2026, 10, 21, 0, 0).timestamp()),
         )
@@ -139,7 +139,7 @@ class CoverageTests(unittest.TestCase):
         row = tuesday.as_heatmap_day()
         assert row["coverage"] == "sampled"
         assert row["observedSlots"] == 0
-        assert row["paint"] == "dim"
+        assert row["paint"] == "blank"
         assert row["label"] == tuesday.label
         assert "intervals" not in row
         assert row["coverage"] != "observed"
