@@ -40,7 +40,8 @@ Panel {
     mutes: [],
     openRepos: [],
     subject: ({ pattern: "", isDefault: true }),
-    hardSkipNote: ""
+    hardSkipNote: "",
+    authorEmails: []
   })
   property int dataRev: 0
   property var last7: []
@@ -1181,10 +1182,16 @@ Panel {
                 color: {
                   var _ = root.dataRev
                   var d = root.selectedDay || {}
-                  var idxs = d.slotIndexes || []
-                  var lit = false
-                  for (var i = 0; i < idxs.length; i++) if (idxs[i] === index) lit = true
-                  return lit ? root.accent : Qt.rgba(root.contentForeground.r, root.contentForeground.g, root.contentForeground.b, 0.16)
+                  var hasObserved = d.observedSlotIndexes !== undefined && d.observedSlotIndexes !== null
+                  var obs = hasObserved ? d.observedSlotIndexes : (d.slotIndexes || [])
+                  var all = d.slotIndexes || []
+                  var observed = false
+                  for (var i = 0; i < obs.length; i++) if (obs[i] === index) observed = true
+                  if (observed) return root.accent
+                  var gitOnly = false
+                  for (var j = 0; j < all.length; j++) if (all[j] === index) gitOnly = true
+                  if (gitOnly) return root.colorForSlots(1, "git-history-only")
+                  return Qt.rgba(root.contentForeground.r, root.contentForeground.g, root.contentForeground.b, 0.16)
                 }
               }
             }
@@ -1404,6 +1411,17 @@ Panel {
               visible: (root.sheet.hardSkipNote || "") !== ""
               width: parent.width
               text: root.sheet.hardSkipNote || ""
+              color: root.dim
+              font.family: root.contentFontFamily
+              font.pixelSize: Style.font.caption
+              wrapMode: Text.WordWrap
+            }
+
+            Text {
+              visible: (root.sheet.authorEmails || []).length > 0
+              width: parent.width
+              textFormat: Text.PlainText
+              text: "Commit emails: " + (root.sheet.authorEmails || []).join(", ")
               color: root.dim
               font.family: root.contentFontFamily
               font.pixelSize: Style.font.caption

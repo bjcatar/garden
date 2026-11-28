@@ -315,6 +315,7 @@ def settings_sheet(
     *,
     home: Path,
     force_offers: bool = False,
+    author_emails: Optional[Sequence[str]] = None,
 ) -> Dict[str, Any]:
     raw = dict(settings) if isinstance(settings, Mapping) else None
     normalized = normalize_settings(raw)
@@ -354,6 +355,10 @@ def settings_sheet(
         if shown and not repo_muted(label, path, name, exclude):
             open_repos.append(shown)
     pattern = str(normalized.get("ignoreSubject") or DEFAULT_IGNORE_SUBJECT)
+    if author_emails is None:
+        emails = [str(item).strip() for item in (normalized.get("authorEmails") or []) if str(item).strip()]
+    else:
+        emails = [str(item).strip() for item in author_emails if str(item).strip()]
     return {
         "version": manifest_version(manifest),
         "roots": roots_out,
@@ -362,6 +367,7 @@ def settings_sheet(
         "openRepos": open_repos,
         "subject": {"pattern": pattern, "isDefault": pattern == DEFAULT_IGNORE_SUBJECT},
         "hardSkipNote": HARD_SKIP_NOTE,
+        "authorEmails": emails,
     }
 
 
@@ -1241,17 +1247,24 @@ class ProbeOff:
 
 @dataclass(frozen=True)
 class ProbeOk:
-    """Every walked target finished. An empty event tuple is a successful look."""
+    """Every walked target finished, or the failures are named on paths.
+
+    An empty event tuple is a successful look. paths names roots that did not
+    finish when other roots did.
+    """
 
     events: tuple[Mapping[str, Any], ...] = ()
     agent_counts: Mapping[str, int] | None = None
+    paths: tuple[str, ...] = ()
+    agent_count_day: str | None = None
 
 
 @dataclass(frozen=True)
 class ProbeFailed:
-    """At least one walked target did not finish. events are the roots that did."""
+    """Every walked target failed. events are whatever finished before the failure. paths names the roots."""
 
     events: tuple[Mapping[str, Any], ...] = ()
+    paths: tuple[str, ...] = ()
 
 
 Probe = ProbeOff | ProbeOk | ProbeFailed
@@ -1282,6 +1295,8 @@ class ScanState:
     last_git: Literal["off", "ok", "failed"] | None
     last_agents: Literal["off", "ok", "failed"] | None
     agent_counts: tuple[tuple[str, int], ...]
+    file_failures: tuple[str, ...] = ()
+    agent_count_day: str | None = None
 
     def to_json(self) -> dict[str, Any]:
         """state.json object. Omits lastSampleAt and seenGit."""
@@ -1295,6 +1310,10 @@ class ScanState:
             },
             "agentCounts": {key: value for key, value in self.agent_counts},
         }
+        if self.file_failures:
+            payload["fileFailures"] = list(self.file_failures)
+        if self.agent_count_day:
+            payload["agentCountDay"] = self.agent_count_day
         if self.first_sample_at is not None:
             payload = {"firstSampleAt": self.first_sample_at, **payload}
         if (
@@ -1349,6 +1368,7 @@ class DayCoverage:
             "repos": list(self.repos),
             "coverage": self.coverage,
             "slotIndexes": list(self.slot_indexes),
+            "observedSlotIndexes": list(self.observed_slot_indexes),
             "bySlot": self.by_slot,
             "observedSlots": self.observed_slots,
             "paint": self.paint,
@@ -1366,21 +1386,34 @@ def process_failed(returncode: int | None, failure: str | None) -> bool:
     return returncode != 0
 
 
+def _probe_paths(probe: Probe) -> tuple[str, ...]:
+    if isinstance(probe, (ProbeOk, ProbeFailed)):
+        return tuple(path for path in probe.paths if path)
+    return ()
+
+
 def combine_file_probes(parts: Sequence[ProbeOk | ProbeFailed]) -> ProbeOk | ProbeFailed:
-    """One failed root fails the file probe. Events stay in part order, including successes."""
+    """Name a failed root and keep roots that finished.
+
+    Events stay in part order. Every root failed returns ProbeFailed.
+    One finished root returns ProbeOk and keeps the failed paths.
+    """
     if not parts:
         raise ValueError("combine_file_probes requires at least one probe")
     events: List[Mapping[str, Any]] = []
-    failed = False
+    paths: List[str] = []
+    failed = 0
     for part in parts:
         if isinstance(part, ProbeFailed):
-            failed = True
+            failed += 1
         elif not isinstance(part, ProbeOk):
             raise TypeError(type(part).__name__)
         events.extend(part.events)
-    if failed:
-        return ProbeFailed(events=tuple(events))
-    return ProbeOk(events=tuple(events))
+        paths.extend(_probe_paths(part))
+    named = tuple(dict.fromkeys(paths))
+    if failed and failed == len(parts):
+        return ProbeFailed(events=tuple(events), paths=named)
+    return ProbeOk(events=tuple(events), paths=named)
 
 
 def parse_scan_state(raw: Mapping[str, Any] | None) -> ScanState:
@@ -1435,6 +1468,15 @@ def parse_scan_state(raw: Mapping[str, Any] | None) -> ScanState:
             last_attempt_at = float(at)
             last_files, last_git, last_agents = marks
 
+    failures: List[str] = []
+    raw_failures = raw.get("fileFailures")
+    if isinstance(raw_failures, list):
+        for item in raw_failures:
+            if isinstance(item, str) and item and item not in failures:
+                failures.append(item)
+    count_day = raw.get("agentCountDay")
+    agent_count_day = count_day if isinstance(count_day, str) and count_day else None
+
     return ScanState(
         first_sample_at=first_sample_at,
         file_cursor=cursor,
@@ -1447,6 +1489,8 @@ def parse_scan_state(raw: Mapping[str, Any] | None) -> ScanState:
         last_git=last_git,
         last_agents=last_agents,
         agent_counts=_agent_pairs(raw.get("agentCounts") if isinstance(raw.get("agentCounts"), Mapping) else None),
+        file_failures=tuple(failures),
+        agent_count_day=agent_count_day,
     )
 
 
@@ -1488,22 +1532,32 @@ def plan_scan(
     git_ok_at = state.git_ok_at
     agents_ok_at = state.agents_ok_at
     agent_counts = state.agent_counts
+    file_failures = state.file_failures
+    agent_count_day = state.agent_count_day
 
     if files_mark == "ok":
         files_ok_at = _forward(files_ok_at, now)
+        file_failures = _probe_paths(files)
         if now > since:
             file_windows = tuple(
                 FileWindow(start, end)
                 for start, end in _merge_spans([*[(w.start, w.end) for w in file_windows], (since, now)])
             )
             file_cursor = now
+    elif files_mark == "failed":
+        file_failures = _probe_paths(files)
+    elif files_mark == "off":
+        file_failures = ()
     if git_mark == "ok":
         git_ok_at = _forward(git_ok_at, now)
     if agents_mark == "ok" and isinstance(agents, ProbeOk):
         agents_ok_at = _forward(agents_ok_at, now)
         agent_counts = _agent_pairs(agents.agent_counts)
+        if agents.agent_count_day:
+            agent_count_day = agents.agent_count_day
     elif agents_mark == "off":
         agent_counts = ()
+        agent_count_day = None
 
     first_sample_at = state.first_sample_at
     if first_sample_at is None and "ok" in (files_mark, git_mark, agents_mark):
@@ -1534,6 +1588,8 @@ def plan_scan(
             last_git=last_git,
             last_agents=last_agents,
             agent_counts=agent_counts,
+            file_failures=file_failures,
+            agent_count_day=agent_count_day,
         ),
     )
 
@@ -1723,11 +1779,23 @@ def cover_days(
     return covered
 
 
+def _files_failed_sentence(paths: Sequence[str]) -> str:
+    names = [path for path in paths if path]
+    if not names:
+        return ""
+    if len(names) == 1:
+        return f"Files failed in {names[0]}."
+    return "Files failed in " + ", ".join(names) + "."
+
+
 def scan_status_text(state: ScanState, timer_enabled: bool) -> str:
     """Settings sentence. The timer clause says enabled or off, and never a cadence."""
     timer = "Timer enabled." if timer_enabled else "Timer off."
+    failed_files = _files_failed_sentence(state.file_failures)
     marks = (state.last_files, state.last_git, state.last_agents)
     if state.last_attempt_at is None or any(mark not in _MARKS for mark in marks):
+        if failed_files:
+            return f"{failed_files} {timer}"
         return f"No successful scan yet. {timer}"
     if all(mark == "off" for mark in marks):
         return f"No successful scan yet. {timer}"
@@ -1751,6 +1819,8 @@ def scan_status_text(state: ScanState, timer_enabled: bool) -> str:
         return lines
 
     if all(mark == "ok" for _, mark in enabled):
+        if failed_files:
+            return f"Last scan {stamp}. {failed_files} {timer}"
         return f"Last scan {stamp}. {timer}"
 
     failed = [name for name, mark in enabled if mark == "failed"]
@@ -1760,6 +1830,8 @@ def scan_status_text(state: ScanState, timer_enabled: bool) -> str:
         parts = ", ".join(f"{name} {mark}" for name, mark in enabled)
         pieces = [f"Last scan {stamp}, partial, {parts}."]
     pieces.extend(clock_sentences(failed))
+    if failed_files:
+        pieces.append(failed_files)
     pieces.append(timer)
     return " ".join(pieces)
 
