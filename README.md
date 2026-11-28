@@ -127,8 +127,9 @@ MIT
 Run `bash tests/test_panel_lifecycle.sh` in an Omarchy Wayland session. It loads
 the real Garden panel and `PluginBarApi` in a separate Quickshell process while
 holding popup surfaces closed. It checks open, toggle, key-catcher and outside-click
-close routes, and dismissal when the bar setter throws. It does not simulate
-physical keyboard or pointer input.
+close routes, and dismissal when the bar hook throws. Hover-suppress and
+`requestPopout` stubs are installed only when that `PluginBarApi` declares the
+hook. It does not simulate physical keyboard or pointer input.
 
 ## Maintainers
 

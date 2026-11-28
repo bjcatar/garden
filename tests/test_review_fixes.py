@@ -329,5 +329,97 @@ class AuthorEmailTests(unittest.TestCase):
         self.assertIn("observedSlotIndexes", panel)
 
 
+class TrustSurfaceTests(unittest.TestCase):
+    def test_sampled_empty_paints_blank_and_unknown_stays_dim(self):
+        start = date(2026, 10, 18)
+        end = date(2026, 10, 21)
+        state = g.parse_scan_state({
+            "firstSampleAt": datetime(2026, 10, 19, 18, 0).timestamp(),
+            "fileCursor": datetime(2026, 10, 21, 9, 0).timestamp(),
+            "fileWindows": [[
+                datetime(2026, 10, 19, 0, 0).timestamp(),
+                datetime(2026, 10, 21, 9, 0).timestamp(),
+            ]],
+        })
+        days = g.cover_days([], state, start, end)
+        self.assertEqual(days["2026-10-18"].coverage, "unknown")
+        self.assertEqual(days["2026-10-18"].paint, "dim")
+        self.assertEqual(days["2026-10-20"].coverage, "sampled")
+        self.assertEqual(days["2026-10-20"].observed_slots, 0)
+        self.assertEqual(days["2026-10-20"].paint, "blank")
+        self.assertIn("had no file change", g.YEAR_SQUARE_NOTE)
+        self.assertIn("Dim days were not sampled.", g.YEAR_SQUARE_NOTE)
+
+    def test_stale_scan_is_not_today(self):
+        script = r"""
+const fs = require("fs");
+const src = fs.readFileSync(process.argv[1], "utf8");
+const api = Function(src + "\nreturn { todayView };")();
+const stale = api.todayView(
+  "2026-11-27",
+  "2026-11-28",
+  "3 half-hours sampled on this machine today",
+  "2026-11-27"
+);
+if (stale.current !== false) throw new Error("stale counted as today");
+if (stale.date !== "2026-11-28") throw new Error("date " + stale.date);
+if (stale.headline !== "Last scan 2026-11-27") throw new Error(stale.headline);
+const live = api.todayView(
+  "2026-11-28",
+  "2026-11-28",
+  "1 half-hour sampled on this machine today",
+  "2026-11-28"
+);
+if (live.current !== true) throw new Error("live not current");
+if (live.headline !== "1 half-hour sampled on this machine today") throw new Error(live.headline);
+if (live.date !== "2026-11-28") throw new Error(live.date);
+"""
+        proc = subprocess.run(
+            ["node", "-e", script, str(ROOT / "Heatmap.js")],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        panel = (ROOT / "Panel.qml").read_text(encoding="utf-8")
+        self.assertIn("Heatmap.todayView", panel)
+        self.assertIn("if (!todayView.current) return 0", panel)
+
+    def test_popout_switch_clears_hover_suppression(self):
+        panel = (ROOT / "Panel.qml").read_text(encoding="utf-8")
+        bar = (ROOT / "BarWidget.qml").read_text(encoding="utf-8")
+        switched = panel.split("function closeForPopoutSwitch()", 1)[1].split("function toggle()", 1)[0]
+        self.assertIn("popoutSwitchClosing = true", switched)
+        self.assertIn("root.close()", switched)
+        opened = panel.split("onOpenedChanged:", 1)[1].split("onSettingsOpenChanged:", 1)[0]
+        self.assertIn("setCenterHoverRevealSuppressed(false)", opened)
+        call = bar.split("function closeForPopoutSwitch()", 1)[1].split("implicitWidth:", 1)[0]
+        self.assertIn("item.closeForPopoutSwitch", call)
+        self.assertNotIn("panelLoader.item.closeForPopoutSwitch()", call)
+        setter = panel.split("function setCenterHoverRevealSuppressed(value)", 1)[1].split("function moveDay", 1)[0]
+        self.assertIn('typeof root.bar.setCenterHoverRevealSuppressed === "function"', setter)
+        self.assertIn('typeof root.bar.requestPopout === "function"', setter)
+        self.assertIn("root.bar.requestPopout(root.barIdentity)", setter)
+        self.assertIn('typeof root.bar.releasePopout === "function"', setter)
+        self.assertIn("root.bar.releasePopout(root.barIdentity)", setter)
+        lifecycle = (ROOT / "tests" / "qml" / "panel-lifecycle.qml").read_text(encoding="utf-8")
+        self.assertNotIn("_setCenterHoverRevealSuppressed:", lifecycle)
+        self.assertIn('"_setCenterHoverRevealSuppressed" in api', lifecycle)
+        self.assertIn('"_requestPopout" in api', lifecycle)
+        self.assertIn("garden.closeForPopoutSwitch()", lifecycle)
+        self.assertIn("Popout switch did not close", lifecycle)
+        self.assertIn("Popout switch left hover suppressed", lifecycle)
+        self.assertNotIn("contentItem[0].closeRequested()", lifecycle)
+        self.assertIn('typeof node.closeRequested === "function"', lifecycle)
+
+    def test_copy_says_sampled_activity(self):
+        for name in ("BarWidget.qml", "Panel.qml", "manifest.json"):
+            text = (ROOT / name).read_text(encoding="utf-8")
+            self.assertNotIn("You built", text, name)
+            self.assertNotIn("hour built", text, name)
+            self.assertNotIn("Hours built", text, name)
+        panel = (ROOT / "Panel.qml").read_text(encoding="utf-8")
+        self.assertIn('text: "Files failed in "', panel)
+        self.assertIn('colorForSlots(0, "blank")', panel)
+
+
 if __name__ == "__main__":
     unittest.main()

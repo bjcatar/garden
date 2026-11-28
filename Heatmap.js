@@ -93,6 +93,17 @@ function monthLabels(weeks) {
   return labels
 }
 
+function todayView(scannedDate, localDate, headline, rangeEnd) {
+  if (scannedDate && localDate && scannedDate !== localDate) {
+    return { date: localDate, headline: "Last scan " + scannedDate, current: false }
+  }
+  return {
+    date: scannedDate || rangeEnd || localDate || "",
+    headline: headline || "",
+    current: true
+  }
+}
+
 function lastNDays(endIso, n, days) {
   var end = parseIso(endIso)
   var out = []
