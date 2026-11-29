@@ -4,6 +4,7 @@ Path validation checks directories. The coverage functions do not start processe
 """
 from __future__ import annotations
 
+import json
 import os
 import re
 from dataclasses import dataclass
@@ -27,6 +28,7 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     "excludeRepos": [],
     "ignoreSubject": DEFAULT_IGNORE_SUBJECT,
     "authorEmails": [],
+    "repoEmails": {},
     "sources": {"files": True, "git": True, "agents": False},
     "slotMinutes": SLOT_MINUTES,
 }
@@ -234,6 +236,12 @@ def _copy_settings(settings: Mapping[str, Any]) -> Dict[str, Any]:
     sources = data.get("sources")
     if isinstance(sources, dict):
         data["sources"] = dict(sources)
+    repo_emails = data.get("repoEmails")
+    if isinstance(repo_emails, dict):
+        data["repoEmails"] = {
+            str(key): list(value) if isinstance(value, list) else value
+            for key, value in repo_emails.items()
+        }
     return data
 
 
@@ -298,6 +306,113 @@ def apply_mute(settings: Mapping[str, Any], raw: str, mute: bool) -> Dict[str, A
     return data
 
 
+def _clean_emails(raw: Any) -> List[str]:
+    if not isinstance(raw, list):
+        return []
+    emails: List[str] = []
+    seen: Set[str] = set()
+    for item in raw:
+        text = str(item).strip()
+        key = text.lower()
+        if not text or "@" not in text or key in seen:
+            continue
+        seen.add(key)
+        emails.append(text)
+    return emails
+
+
+def apply_repo_emails(settings: Mapping[str, Any], repo: str, emails: Sequence[str]) -> Dict[str, Any]:
+    """Store author emails for one repo. An empty list removes that override."""
+    data = _copy_settings(settings)
+    current = data.get("repoEmails")
+    stored = dict(current) if isinstance(current, dict) else {}
+    text = "" if repo is None else str(repo).strip()
+    cleaned = _clean_emails(list(emails))
+    if not text:
+        data["repoEmails"] = stored
+        return data
+    if cleaned:
+        stored[text] = cleaned
+    else:
+        stored.pop(text, None)
+    data["repoEmails"] = stored
+    return data
+
+
+def apply_ignore_subject(settings: Mapping[str, Any], pattern: str) -> Dict[str, Any]:
+    data = _copy_settings(settings)
+    text = "" if pattern is None else str(pattern).strip()
+    if text:
+        data["ignoreSubject"] = text
+    return data
+
+
+def path_under_roots(raw: str, roots: Sequence[str], home: Path) -> Optional[Path]:
+    """Resolve raw and require it to stay inside a configured root.
+
+    Symlinks are resolved before the check. The home directory itself is rejected.
+    """
+    text = "" if raw is None else str(raw).strip()
+    if not text:
+        return None
+    base_home = Path(home)
+    try:
+        target = expand_root(text, base_home).resolve()
+        resolved_home = base_home.resolve()
+    except (OSError, RuntimeError, ValueError):
+        return None
+    if target == resolved_home:
+        return None
+    for root in roots:
+        try:
+            base = expand_root(str(root), base_home).resolve()
+        except (OSError, RuntimeError, ValueError):
+            continue
+        if base == resolved_home:
+            continue
+        try:
+            target.relative_to(base)
+        except ValueError:
+            continue
+        return target
+    return None
+
+
+def ledger_event_matches_repo(event: Mapping[str, Any], target: Path, home: Path) -> bool:
+    repo = event.get("repo")
+    if not isinstance(repo, str):
+        return False
+    text = repo.strip()
+    if not text:
+        return False
+    if text in {display_path(target, home), str(target)}:
+        return True
+    try:
+        return expand_root(text, home).resolve() == target
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+
+def forget_ledger_text(text: str, target: Path, home: Path) -> tuple[str, int]:
+    """Drop ledger lines for target. Malformed lines stay. Returns text and a removed count."""
+    kept: List[str] = []
+    removed = 0
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            kept.append(line)
+            continue
+        if isinstance(event, dict) and ledger_event_matches_repo(event, target, home):
+            removed += 1
+            continue
+        kept.append(line)
+    body = ("\n".join(kept) + "\n") if kept else ""
+    return body, removed
+
+
 def _repo_bits(repo: Mapping[str, Any]) -> tuple[str, str, str, str]:
     path = str(repo.get("path") or "")
     name = str(repo.get("name") or "")
@@ -359,6 +474,17 @@ def settings_sheet(
         emails = [str(item).strip() for item in (normalized.get("authorEmails") or []) if str(item).strip()]
     else:
         emails = [str(item).strip() for item in author_emails if str(item).strip()]
+    repo_email_rows: List[Dict[str, Any]] = []
+    raw_repo_emails = normalized.get("repoEmails") or {}
+    if isinstance(raw_repo_emails, dict):
+        for key in sorted(raw_repo_emails):
+            values = raw_repo_emails[key]
+            if not isinstance(values, list):
+                continue
+            repo_email_rows.append({
+                "repo": str(key),
+                "emails": [str(item) for item in values if str(item).strip()],
+            })
     return {
         "version": manifest_version(manifest),
         "roots": roots_out,
@@ -368,6 +494,7 @@ def settings_sheet(
         "subject": {"pattern": pattern, "isDefault": pattern == DEFAULT_IGNORE_SUBJECT},
         "hardSkipNote": HARD_SKIP_NOTE,
         "authorEmails": emails,
+        "repoEmails": repo_email_rows,
     }
 
 
@@ -387,6 +514,15 @@ def normalize_settings(raw: Optional[Dict[str, Any]]) -> Dict[str, Any]:
         data["ignoreSubject"] = raw["ignoreSubject"]
     if "authorEmails" in raw and isinstance(raw["authorEmails"], list):
         data["authorEmails"] = [str(x).strip() for x in raw["authorEmails"] if str(x).strip()]
+    repo_emails = raw.get("repoEmails")
+    cleaned_repo_emails: Dict[str, List[str]] = {}
+    if isinstance(repo_emails, dict):
+        for key, value in repo_emails.items():
+            name = str(key).strip()
+            emails = _clean_emails(value)
+            if name and emails:
+                cleaned_repo_emails[name] = emails
+    data["repoEmails"] = cleaned_repo_emails
     if isinstance(raw.get("sources"), dict):
         for key in ("files", "git", "agents"):
             if key in raw["sources"]:
@@ -483,6 +619,38 @@ def collect_review(days: Sequence[Dict[str, Any]], today: date, min_active_days:
 
 def retain_events(events: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
     return list(events)
+
+
+def reflog_action(subject: str) -> str:
+    text = (subject or "").strip()
+    if not text:
+        return ""
+    head = text.split(":", 1)[0].split()
+    word = head[0].lower() if head else ""
+    if word in ("checkout", "pull", "rebase"):
+        return word
+    return ""
+
+
+def parse_reflog(text: str, repo: str) -> Dict[tuple, str]:
+    """Map (repo, day, slot) to checkout, pull, or rebase. The first action in a slot wins."""
+    marks: Dict[tuple, str] = {}
+    for line in (text or "").splitlines():
+        if "\t" not in line:
+            continue
+        stamp, subject = line.split("\t", 1)
+        found = re.search(r"(\d{4}-\d{2}-\d{2})[ T](\d{2}):(\d{2})", stamp)
+        if not found:
+            continue
+        action = reflog_action(subject)
+        if not action:
+            continue
+        day = found.group(1)
+        slot = event_slot(day, int(found.group(2)), int(found.group(3)))[1]
+        key = (repo, day, slot)
+        if key not in marks:
+            marks[key] = action
+    return marks
 
 
 _OBSERVED = ("file", "agent")
@@ -804,20 +972,35 @@ def _week_headline(days_active: int, machine_hours: float) -> str:
     return f"{days_active} {noun} active{_DOT}{_hour_text(machine_hours)}h on this machine"
 
 
+def shown_week_start(today: date, anchor: Optional[date] = None) -> date:
+    """Monday of the week to show. A later anchor stays on the week that contains today."""
+    if isinstance(today, datetime) or not isinstance(today, date):
+        raise TypeError("today must be a date")
+    chosen = today if anchor is None else anchor
+    if isinstance(chosen, datetime) or not isinstance(chosen, date):
+        raise TypeError("week_of must be a date")
+    if chosen > today:
+        chosen = today
+    return _monday_on_or_before(chosen)
+
+
 def summarize_activity(
     events: Optional[Iterable[Any]],
     today: date,
     coverage: Optional[Dict[str, str]] = None,
+    week_of: Optional[date] = None,
 ) -> Dict[str, Any]:
     """This week and projects from ledger events.
 
     machineHours counts each observed half-hour once.
     Project windows may overlap that total. They are not added into it.
+    week_of selects an earlier week. It cannot move past the week that contains today.
     """
     if isinstance(today, datetime) or not isinstance(today, date):
         raise TypeError("today must be a date")
-    week_start = _monday_on_or_before(today)
+    week_start = shown_week_start(today, week_of)
     week_end = week_start + timedelta(days=6)
+    week_limit = min(week_end, today)
     rows: List[tuple] = []
     for raw in events or []:
         parsed = _parse_event(raw)
@@ -833,7 +1016,7 @@ def summarize_activity(
             by_repo.setdefault(row[3], []).append(row)
 
     def in_week(when: date) -> bool:
-        return week_start <= when <= today
+        return week_start <= when <= week_limit
 
     observed: Set[tuple] = set()
     day_slots: Dict[date, Set[int]] = {}
@@ -889,7 +1072,7 @@ def summarize_activity(
     _attach_also(week_projects, rows)
     _attach_also(projects, rows)
 
-    spans = _week_spans(rows, week_start, today)
+    spans = _week_spans(rows, week_start, week_limit)
     for span in spans:
         span["line"] = _window_line(span)
     recent = [_commit_payload(row) for row in _deduped_commits(week_rows)[:_WEEK_COMMIT_CAP]]
@@ -953,7 +1136,7 @@ def summarize_activity(
             bits.append("1 recent commit")
         elif commit_count > 1:
             bits.append(f"{commit_count} recent commits")
-        bits.append("a blank Note")
+        bits.append("a blank Note" if not report.get("note") else "a note")
         if len(bits) == 2:
             detail = f"{bits[0]} and {bits[1]}"
         else:
@@ -977,6 +1160,111 @@ def summarize_activity(
     week["copyHint"] = week_copy_hint(week)
     week["resume"] = resume_markdown(week)
     return {"week": week, "projects": projects}
+
+
+def earlier_weeks(
+    events: Optional[Iterable[Any]],
+    today: date,
+    coverage: Optional[Dict[str, str]] = None,
+) -> Dict[str, Dict[str, Any]]:
+    """Week reports before the current week, keyed by Monday, within the year window."""
+    current = shown_week_start(today)
+    cursor = _monday_on_or_before(today - timedelta(days=364))
+    found: Dict[str, Dict[str, Any]] = {}
+    while cursor < current:
+        week = summarize_activity(events, today, coverage, week_of=cursor)["week"]
+        found[week["start"]] = week
+        cursor += timedelta(days=7)
+    return found
+
+
+def apply_week_note(week: Mapping[str, Any], note: str) -> Dict[str, Any]:
+    """Fill ## Note from a local note. An empty note restores the blank section."""
+    updated = dict(week)
+    markdown = updated.get("markdown")
+    if not isinstance(markdown, str):
+        return updated
+    marker = "\n## Note\n"
+    at = markdown.rfind(marker)
+    if at < 0:
+        return updated
+    base = markdown[:at] + "\n## Note\n\n"
+    text = (note or "").strip()
+    hint = updated.get("copyHint")
+    if isinstance(hint, str):
+        hint = hint.replace("a note", "a blank Note")
+    if not text:
+        updated.pop("note", None)
+        updated["markdown"] = base
+        if isinstance(hint, str):
+            updated["copyHint"] = hint
+        return updated
+    updated["note"] = text
+    updated["markdown"] = base + text + "\n"
+    if isinstance(hint, str):
+        updated["copyHint"] = hint.replace("a blank Note", "a note")
+    return updated
+
+
+def normalize_notes(raw: Any) -> Dict[str, Dict[str, str]]:
+    weeks: Dict[str, str] = {}
+    days: Dict[str, str] = {}
+    if isinstance(raw, dict):
+        for key, bucket in (("weeks", weeks), ("days", days)):
+            source = raw.get(key)
+            if not isinstance(source, dict):
+                continue
+            for day, note in source.items():
+                if not isinstance(day, str) or not isinstance(note, str):
+                    continue
+                try:
+                    date.fromisoformat(day)
+                except ValueError:
+                    continue
+                text = note.strip()
+                if text:
+                    bucket[day] = text
+    return {"weeks": weeks, "days": days}
+
+
+def note_week_key(day: date) -> str:
+    return _monday_on_or_before(day).isoformat()
+
+
+def left_off_line(name: str, branch: str, dirty: int) -> str:
+    parts = [name, branch]
+    count = int(dirty or 0)
+    if count > 0:
+        parts.append(f"{count} uncommitted")
+    return _DOT.join(part for part in parts if part)
+
+
+def attach_left_off(activity: Dict[str, Any], statuses: Mapping[str, Any]) -> None:
+    """Add branch and dirty count to projects. Missing git status is skipped."""
+    if not isinstance(activity, dict):
+        return
+
+    def paint(projects: Any) -> None:
+        if not isinstance(projects, list):
+            return
+        for project in projects:
+            if not isinstance(project, dict):
+                continue
+            status = statuses.get(project.get("name") or "")
+            if not status:
+                continue
+            branch, dirty = status
+            if not branch:
+                continue
+            project["branch"] = branch
+            project["dirty"] = int(dirty or 0)
+            project["leftOff"] = left_off_line(str(project.get("name") or ""), branch, int(dirty or 0))
+
+    paint(activity.get("projects"))
+    week = activity.get("week")
+    if isinstance(week, dict):
+        paint(week.get("projects"))
+        week["resume"] = resume_markdown(week)
 
 
 def week_markdown(week: Mapping[str, Any]) -> str:
@@ -1054,6 +1342,9 @@ def resume_markdown(week: Mapping[str, Any]) -> str:
         if not isinstance(project, Mapping):
             continue
         name = str(project.get("name") or "")
+        left = project.get("leftOff")
+        if isinstance(left, str) and left:
+            project_lines.append(left)
         touched = project.get("touched") if isinstance(project.get("touched"), str) else ""
         if not touched:
             touched = _touched_line(project)
@@ -1714,11 +2005,23 @@ def _paint(coverage: str, observed: int) -> Literal["dim", "pale", "lit", "blank
     return "dim"
 
 
+def _move_clause(by_slot: Mapping[str, Any]) -> str:
+    seen: List[str] = []
+    for info in by_slot.values():
+        if not isinstance(info, Mapping):
+            continue
+        move = info.get("move")
+        if isinstance(move, str) and move and move not in seen:
+            seen.append(move)
+    return ", ".join(seen)
+
+
 def cover_days(
     events: Sequence[Mapping[str, Any]],
     state: ScanState,
     start: date,
     end: date,
+    moves: Optional[Mapping[tuple, str]] = None,
 ) -> dict[str, DayCoverage]:
     """Every local day from start through end. Only end gets a headline. Bounds are local midnights."""
     tallies = _tally_events(events)
@@ -1750,15 +2053,25 @@ def cover_days(
             coverage = "unknown"
         else:
             coverage = "gap"
-        by_slot = {
-            str(index): {
+        by_slot = {}
+        for index, info in sorted(bucket["by_slot"].items()):
+            entry: Dict[str, Any] = {
                 "git": info["git"],
                 "file": info["file"],
                 "repos": sorted(info["repos"]),
             }
-            for index, info in sorted(bucket["by_slot"].items())
-        }
+            if moves:
+                for repo in entry["repos"]:
+                    action = moves.get((repo, iso, index))
+                    if action:
+                        entry["move"] = action
+                        break
+            by_slot[str(index)] = entry
         pretty = _pretty(day)
+        label = _day_label(pretty, coverage, observed, intervals, read_at, day_start, day_end)
+        move_label = _move_clause(by_slot)
+        if move_label:
+            label = f"{label} · {move_label}"
         covered[iso] = DayCoverage(
             day=iso,
             coverage=coverage,
@@ -1774,7 +2087,7 @@ def cover_days(
             intervals=intervals,
             read_at=read_at,
             paint=_paint(coverage, observed),
-            label=_day_label(pretty, coverage, observed, intervals, read_at, day_start, day_end),
+            label=label,
             headline=_day_headline(coverage, observed) if day == end else "",
         )
         day += timedelta(days=1)

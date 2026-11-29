@@ -8,6 +8,7 @@ from __future__ import annotations
 import fcntl
 import json
 import os
+import re
 import stat
 import subprocess
 import sys
@@ -27,6 +28,15 @@ STATE_PATH = STATE_DIR / "state.json"
 LEDGER_PATH = STATE_DIR / "ledger.jsonl"
 LOCK_PATH = STATE_DIR / "scan.lock"
 USAGE_DIR = Path.home() / ".local/state/omarchy/agents/usage"
+_STATE_NAMES = (
+    "settings.json",
+    "heatmap.json",
+    "state.json",
+    "ledger.jsonl",
+    "scan.lock",
+    "this-week.md",
+    "notes.json",
+)
 SKIP_DIR_NAMES = {
     ".git", ".hg", ".svn", ".venv", "venv", "node_modules", "target", "dist",
     "build", ".cache", ".tox", "__pycache__", ".mypy_cache", ".pytest_cache",
@@ -67,6 +77,41 @@ def _private_dir(path: Path) -> None:
     os.chmod(path, 0o700)
 
 
+def notes_path() -> Path:
+    return STATE_DIR / "notes.json"
+
+
+def tighten_state_files() -> None:
+    """Make the state directory and existing state files private, including leftovers from older installs."""
+    _private_dir(STATE_DIR)
+    try:
+        root = STATE_DIR.resolve()
+    except OSError:
+        root = STATE_DIR
+    candidates = [
+        SETTINGS_PATH,
+        HEATMAP_PATH,
+        STATE_PATH,
+        LEDGER_PATH,
+        LOCK_PATH,
+        notes_path(),
+    ]
+    candidates.extend(STATE_DIR / name for name in _STATE_NAMES)
+    seen: Set[str] = set()
+    for path in candidates:
+        key = str(path)
+        if key in seen:
+            continue
+        seen.add(key)
+        try:
+            if not path.is_file():
+                continue
+            path.resolve().relative_to(root)
+        except (OSError, ValueError):
+            continue
+        os.chmod(path, 0o600)
+
+
 def atomic_replace(path: Path, text: str) -> None:
     _private_dir(path.parent)
     tmp = tempfile.NamedTemporaryFile(
@@ -95,7 +140,9 @@ def save_state(state: Dict[str, Any]) -> None:
 
 def _run_cmd(cmd: List[str], timeout: int) -> Tuple[Optional[int], str, Optional[str]]:
     try:
-        result = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=False)
+        result = subprocess.run(
+            cmd, capture_output=True, text=True, timeout=timeout, check=False, shell=False,
+        )
     except subprocess.TimeoutExpired:
         return None, "", "timeout"
     except FileNotFoundError:
@@ -447,7 +494,32 @@ def _configured_emails(settings: Dict[str, Any]) -> List[str]:
     return [str(item).strip() for item in raw if str(item).strip()]
 
 
-def _emails_for_repo(configured: List[str], global_email: str, repo: Path) -> List[str]:
+def _repo_email_override(settings: Dict[str, Any], repo: Path) -> Optional[List[str]]:
+    raw = settings.get("repoEmails")
+    if not isinstance(raw, dict):
+        return None
+    keys = {repo_label(repo), str(repo), repo.name}
+    try:
+        keys.add(str(repo.resolve()))
+    except OSError:
+        pass
+    for key, value in raw.items():
+        if str(key) not in keys or not isinstance(value, list):
+            continue
+        return [str(item).strip() for item in value if str(item).strip()]
+    return None
+
+
+def _emails_for_repo(
+    configured: List[str],
+    global_email: str,
+    repo: Path,
+    settings: Optional[Dict[str, Any]] = None,
+) -> List[str]:
+    if isinstance(settings, dict):
+        override = _repo_email_override(settings, repo)
+        if override is not None:
+            return override
     local = _git_config(repo, "user.email")
     if not configured:
         return [local] if local else []
@@ -507,7 +579,7 @@ def _git_probe(settings: Dict[str, Any], repos: List[Path], today: date) -> g.Pr
     saw_email = False
     events: List[Dict[str, Any]] = []
     for repo in active:
-        emails = _emails_for_repo(configured, global_email, repo)
+        emails = _emails_for_repo(configured, global_email, repo, settings)
         if not emails:
             continue
         saw_email = True
@@ -557,11 +629,81 @@ def _visible_events(
     return kept
 
 
+def _worktree_status(repo: Path) -> Optional[Tuple[str, int]]:
+    code, stdout, failure = _git_run(repo, ["rev-parse", "--abbrev-ref", "HEAD"], timeout=4)
+    if g.process_failed(code, failure):
+        return None
+    branch = stdout.strip()
+    if not branch:
+        return None
+    if branch == "HEAD":
+        branch = "detached"
+    code, porcelain, failure = _git_run(repo, ["status", "--porcelain"], timeout=GIT_TIMEOUT)
+    if g.process_failed(code, failure):
+        return None
+    dirty = sum(1 for line in porcelain.splitlines() if line.strip())
+    return branch, dirty
+
+
+def _worktrees(repos: List[Path], exclude: List[str]) -> Dict[str, Tuple[str, int]]:
+    found: Dict[str, Tuple[str, int]] = {}
+    for repo in _active_repos(repos, exclude):
+        status = _worktree_status(repo)
+        if status is None:
+            continue
+        found[repo_label(repo)] = status
+    return found
+
+
+def _reflog_marks(settings: Dict[str, Any], repos: List[Path]) -> Dict[tuple, str]:
+    if not settings.get("sources", {}).get("git", True):
+        return {}
+    marks: Dict[tuple, str] = {}
+    for repo in _active_repos(repos, settings.get("excludeRepos") or []):
+        code, stdout, failure = _git_run(
+            repo,
+            [
+                "reflog", "-n", "400",
+                "--date=format-local:%Y-%m-%dT%H:%M:%S",
+                "--format=%gd%x09%gs",
+            ],
+            timeout=8,
+        )
+        if g.process_failed(code, failure):
+            continue
+        marks.update(g.parse_reflog(stdout, repo_label(repo)))
+    return marks
+
+
+def load_notes() -> Dict[str, Dict[str, str]]:
+    return g.normalize_notes(_read_json(notes_path(), None))
+
+
+def save_notes(notes: Dict[str, Any]) -> None:
+    atomic_replace(notes_path(), json.dumps(g.normalize_notes(notes), indent=2) + "\n")
+
+
+def _apply_saved_notes(activity: Dict[str, Any], notes: Optional[Dict[str, Any]] = None) -> None:
+    saved = notes if isinstance(notes, dict) else {"weeks": {}, "days": {}}
+    weeks = saved.get("weeks") or {}
+    week = activity.get("week")
+    if isinstance(week, dict):
+        activity["week"] = g.apply_week_note(week, weeks.get(str(week.get("start") or ""), ""))
+    earlier = activity.get("earlier")
+    if not isinstance(earlier, dict):
+        return
+    for key, item in list(earlier.items()):
+        if isinstance(item, dict):
+            earlier[key] = g.apply_week_note(item, weeks.get(str(key), ""))
+
+
 def build_heatmap(
     settings: Dict[str, Any],
     state: Any,
     repos: List[Path],
     events: Optional[List[Dict[str, Any]]] = None,
+    moves: Optional[Dict[tuple, str]] = None,
+    notes: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     today = date.today()
     start = today - timedelta(days=364)
@@ -571,7 +713,7 @@ def build_heatmap(
     exclude = [str(item) for item in raw_exclude] if isinstance(raw_exclude, list) else []
     visible = _visible_events(events, repos, exclude, start)
     parsed = state if isinstance(state, g.ScanState) else g.parse_scan_state(state if isinstance(state, dict) else None)
-    covered = g.cover_days(visible, parsed, start, today)
+    covered = g.cover_days(visible, parsed, start, today, moves)
     days_out = {iso: day.as_heatmap_day() for iso, day in covered.items()}
     today_iso = today.isoformat()
     today_row = days_out.get(today_iso) or {}
@@ -589,6 +731,10 @@ def build_heatmap(
         if isinstance(row, dict) and isinstance(row.get("coverage"), str)
     }
     activity = g.summarize_activity(visible, today, coverage)
+    activity["earlier"] = g.earlier_weeks(visible, today, coverage)
+    saved_notes = g.normalize_notes(notes)
+    _apply_saved_notes(activity, saved_notes)
+    day_notes = saved_notes.get("days") or {}
     return {
         "generatedAt": datetime.now().isoformat(timespec="seconds"),
         "range": {"start": start.isoformat(), "end": today_iso},
@@ -606,11 +752,12 @@ def build_heatmap(
         "scanStatus": g.scan_status_text(parsed, enabled),
         "fileFailures": list(parsed.file_failures),
         "timerEnabled": enabled,
+        "dayNotes": day_notes,
     }
 
 
 def scan() -> Dict[str, Any]:
-    _private_dir(STATE_DIR)
+    tighten_state_files()
     settings = load_settings()
     if not SETTINGS_PATH.is_file():
         save_settings(settings)
@@ -621,6 +768,7 @@ def scan() -> Dict[str, Any]:
     midnight = datetime.combine(today, datetime.min.time()).timestamp()
     file_since = g.file_since_ts(state.file_cursor, midnight)
     repos = discover_repos(settings.get("roots") or [])
+    moves = _reflog_marks(settings, repos)
     files = _file_probe(settings, repos, file_since)
     git = _git_probe(settings, repos, today)
     if settings.get("sources", {}).get("agents"):
@@ -633,13 +781,15 @@ def scan() -> Dict[str, Any]:
     kept = g.retain_events(list(plan.events_to_append))
     append_ledger(kept)
     save_state(plan.state.to_json())
-    snap = build_heatmap(settings, plan.state, repos, ledger + kept)
+    snap = build_heatmap(settings, plan.state, repos, ledger + kept, moves, load_notes())
+    exclude = settings.get("excludeRepos") or []
+    g.attach_left_off(snap.get("activity") or {}, _worktrees(repos, exclude))
     atomic_replace(HEATMAP_PATH, json.dumps(snap) + "\n")
     return snap
 
 
 def with_lock(fn):
-    _private_dir(STATE_DIR)
+    tighten_state_files()
     with LOCK_PATH.open("a+") as fh:
         os.chmod(LOCK_PATH, 0o600)
         fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
@@ -673,6 +823,7 @@ def _print_sheet(result: str, token: str, sheet: Dict[str, Any]) -> None:
         "subject": sheet["subject"],
         "hardSkipNote": sheet["hardSkipNote"],
         "authorEmails": sheet["authorEmails"],
+        "repoEmails": sheet["repoEmails"],
     }
     sys.stdout.write(json.dumps(payload, separators=(",", ":")) + "\n")
     sys.stdout.flush()
@@ -695,7 +846,7 @@ def _detected_author_emails(settings: Dict[str, Any]) -> List[str]:
     repos = discover_repos(settings.get("roots") or [])
     if repos:
         for repo in repos:
-            for email in _emails_for_repo(configured, global_email, repo):
+            for email in _emails_for_repo(configured, global_email, repo, settings):
                 add(email)
         return found
     for email in configured:
@@ -759,6 +910,153 @@ def cmd_mute(raw: str, mute: bool) -> int:
         updated = g.apply_mute(settings, raw, mute)
         save_settings(updated)
         _print_sheet("ok", "", _sheet(updated, force_offers=False))
+        return 0
+
+    return with_lock(run)
+
+
+def _named_repo_under_roots(raw: str, roots: List[str], home: Path) -> Optional[Path]:
+    text = (raw or "").strip()
+    if not text or "/" in text or text.startswith("~") or text.startswith("$"):
+        return None
+    hits: List[Path] = []
+    for repo in discover_repos(roots):
+        if repo.name != text:
+            continue
+        resolved = g.path_under_roots(str(repo), roots, home)
+        if resolved is not None:
+            hits.append(resolved)
+    if len(hits) == 1:
+        return hits[0]
+    return None
+
+
+def cmd_forget(raw: str) -> int:
+    def run() -> int:
+        settings = load_settings()
+        home = Path.home()
+        roots = [str(item) for item in (settings.get("roots") or [])]
+        target = g.path_under_roots(raw, roots, home)
+        if target is None:
+            target = _named_repo_under_roots(raw, roots, home)
+        if target is None:
+            print("That path is outside the watched folders.", file=sys.stderr)
+            return 1
+        if not LEDGER_PATH.is_file():
+            print("ok 0")
+            return 0
+        try:
+            text = LEDGER_PATH.read_text(encoding="utf-8")
+        except OSError:
+            print("Could not read the ledger.", file=sys.stderr)
+            return 1
+        body, removed = g.forget_ledger_text(text, target, home)
+        atomic_replace(LEDGER_PATH, body)
+        print(f"ok {removed}")
+        return 0
+
+    return with_lock(run)
+
+
+def cmd_set_repo_emails(repo: str, raw_emails: str) -> int:
+    def run() -> int:
+        settings = load_settings()
+        text = "" if repo is None else str(repo).strip()
+        if not text:
+            _print_sheet("reject", "empty", _sheet(settings, force_offers=False))
+            return 1
+        if not str(raw_emails or "").strip():
+            updated = g.apply_repo_emails(settings, text, [])
+        else:
+            cleaned = g._clean_emails([part.strip() for part in str(raw_emails).split(",")])
+            if not cleaned:
+                _print_sheet("reject", "email", _sheet(settings, force_offers=False))
+                return 1
+            updated = g.apply_repo_emails(settings, text, cleaned)
+        save_settings(updated)
+        _print_sheet("ok", "", _sheet(updated, force_offers=False))
+        return 0
+
+    return with_lock(run)
+
+
+def cmd_set_ignore(pattern: str) -> int:
+    def run() -> int:
+        settings = load_settings()
+        text = "" if pattern is None else str(pattern).strip()
+        if not text:
+            _print_sheet("reject", "empty", _sheet(settings, force_offers=False))
+            return 1
+        try:
+            re.compile(text)
+        except re.error:
+            _print_sheet("reject", "pattern", _sheet(settings, force_offers=False))
+            return 1
+        updated = g.apply_ignore_subject(settings, text)
+        save_settings(updated)
+        _print_sheet("ok", "", _sheet(updated, force_offers=False))
+        return 0
+
+    return with_lock(run)
+
+
+def _patch_heatmap_note(start: str, note: str) -> None:
+    snap = _load_heatmap()
+    if not isinstance(snap, dict):
+        return
+    activity = snap.get("activity")
+    if not isinstance(activity, dict):
+        return
+    changed = False
+    week = activity.get("week")
+    if isinstance(week, dict) and week.get("start") == start:
+        activity["week"] = g.apply_week_note(week, note)
+        changed = True
+    earlier = activity.get("earlier")
+    if isinstance(earlier, dict) and isinstance(earlier.get(start), dict):
+        earlier[start] = g.apply_week_note(earlier[start], note)
+        changed = True
+    if changed:
+        atomic_replace(HEATMAP_PATH, json.dumps(snap) + "\n")
+
+
+def _patch_day_note(day: str, note: str) -> None:
+    snap = _load_heatmap()
+    if not isinstance(snap, dict):
+        return
+    current = snap.get("dayNotes")
+    notes = dict(current) if isinstance(current, dict) else {}
+    text = (note or "").strip()
+    if text:
+        notes[day] = text
+    else:
+        notes.pop(day, None)
+    snap["dayNotes"] = notes
+    atomic_replace(HEATMAP_PATH, json.dumps(snap) + "\n")
+
+
+def cmd_set_note(kind: str, day_text: str, note: str) -> int:
+    try:
+        parsed = date.fromisoformat(day_text)
+    except ValueError:
+        print("Pass a YYYY-MM-DD date.", file=sys.stderr)
+        return 2
+    key = g.note_week_key(parsed) if kind == "weeks" else parsed.isoformat()
+
+    def run() -> int:
+        notes = load_notes()
+        text = (note or "").strip()
+        bucket = notes.setdefault(kind, {})
+        if text:
+            bucket[key] = text
+        else:
+            bucket.pop(key, None)
+        save_notes(notes)
+        if kind == "weeks":
+            _patch_heatmap_note(key, text)
+        else:
+            _patch_day_note(key, text)
+        print("ok")
         return 0
 
     return with_lock(run)
@@ -855,10 +1153,17 @@ Project windows overlap. These flags do not add them into machine hours.
   --week-json     print a compact JSON summary of this week
   --resume-md     print a short handoff for an agent prompt
   --write-week    overwrite ~/.local/state/omarchy/garden/this-week.md
+  --last-week     with --week-md or --week-json, use the previous week
+  --week DATE     with --week-md or --week-json, use the week of YYYY-MM-DD
   --scan          scan before a week flag
   --stdout        scan, then print today's slot counts as JSON
   --help          show this help
 
+  --forget REPO   drop that repo's ledger events; a mute is left in place
+  --set-week-note DATE TEXT
+  --set-day-note DATE TEXT
+  --set-repo-emails REPO email@host
+  --set-ignore PATTERN
   --add-root PATH
   --remove-root PATH
   --mute REPO
@@ -911,10 +1216,69 @@ def _emit_week(mode: str, week: Dict[str, Any]) -> int:
     return 2
 
 
-def cmd_export(mode: str, force_scan: bool) -> int:
+def _export_today(snap: Dict[str, Any]) -> date:
+    raw = ""
+    span = snap.get("range")
+    if isinstance(span, dict) and isinstance(span.get("end"), str):
+        raw = span["end"]
+    try:
+        return date.fromisoformat(raw)
+    except ValueError:
+        return date.today()
+
+
+def _week_anchor_date(argv: List[str], today: date) -> Tuple[Optional[date], Optional[str]]:
+    if "--last-week" in argv and "--week" in argv:
+        return None, "Pass --last-week or --week, not both."
+    if "--last-week" in argv:
+        return g.shown_week_start(today) - timedelta(days=1), None
+    if "--week" in argv:
+        raw = _flag_value(argv, "--week")
+        if not raw:
+            return None, "Pass --week YYYY-MM-DD."
+        try:
+            return date.fromisoformat(raw), None
+        except ValueError:
+            return None, "Pass --week YYYY-MM-DD."
+    return today, None
+
+
+def _recompute_week(snap: Dict[str, Any], anchor: date) -> Optional[Dict[str, Any]]:
+    today = _export_today(snap)
+    settings = load_settings()
+    repos: List[Path] = []
+    for row in snap.get("repos") or []:
+        if isinstance(row, dict) and row.get("path"):
+            repos.append(Path(str(row["path"])))
+    exclude_raw = settings.get("excludeRepos") or []
+    exclude = [str(item) for item in exclude_raw] if isinstance(exclude_raw, list) else []
+    span = snap.get("range") if isinstance(snap.get("range"), dict) else {}
+    try:
+        start = date.fromisoformat(str(span.get("start") or ""))
+    except ValueError:
+        start = today - timedelta(days=364)
+    days = snap.get("days") if isinstance(snap.get("days"), dict) else {}
+    coverage: Dict[str, str] = {}
+    for iso, row in days.items():
+        if isinstance(row, dict) and isinstance(row.get("coverage"), str):
+            coverage[str(iso)] = row["coverage"]
+    week = g.summarize_activity(
+        _visible_events(load_ledger(), repos, exclude, start),
+        today,
+        coverage,
+        week_of=anchor,
+    )["week"]
+    notes = load_notes()
+    return g.apply_week_note(week, notes["weeks"].get(str(week.get("start") or ""), ""))
+
+
+def cmd_export(mode: str, force_scan: bool, argv: Optional[List[str]] = None) -> int:
+    flags = list(argv or [])
+    anchored = "--last-week" in flags or "--week" in flags
     snap = None if force_scan else _load_heatmap()
-    if snap is not None and g.heatmap_is_fresh(snap, datetime.now()):
-        week = _week_report(snap)
+    fresh = snap is not None and g.heatmap_is_fresh(snap, datetime.now())
+    if fresh and not anchored:
+        week = _week_report(snap or {})
         if week is None:
             print(MISSING_NOTE, file=sys.stderr)
             return 1
@@ -922,8 +1286,19 @@ def cmd_export(mode: str, force_scan: bool) -> int:
     if not force_scan and not HEATMAP_PATH.is_file():
         print(MISSING_HEATMAP, file=sys.stderr)
         return 1
-    scanned = with_lock(scan)
-    week = _week_report(scanned)
+    if not fresh:
+        snap = with_lock(scan)
+    if anchored:
+        anchor, err = _week_anchor_date(flags, _export_today(snap or {}))
+        if err or anchor is None:
+            print(err or "Pass --week YYYY-MM-DD.", file=sys.stderr)
+            return 2
+        week = _recompute_week(snap or {}, anchor)
+        if week is None or not g.week_markdown(week):
+            print(SCAN_NOTE, file=sys.stderr)
+            return 1
+        return _emit_week(mode, week)
+    week = _week_report(snap or {})
     if week is None:
         print(SCAN_NOTE, file=sys.stderr)
         return 1
@@ -944,8 +1319,29 @@ def main(argv: List[str]) -> int:
         print("Pass one of --week-md, --week-json, --resume-md, or --write-week.", file=sys.stderr)
         return 2
     if exports:
-        return cmd_export(exports[0], "--scan" in argv)
+        return cmd_export(exports[0], "--scan" in argv, argv)
 
+    if "--forget" in argv:
+        i = argv.index("--forget")
+        return cmd_forget(argv[i + 1] if i + 1 < len(argv) else "")
+    if "--set-week-note" in argv:
+        i = argv.index("--set-week-note")
+        day_text = argv[i + 1] if i + 1 < len(argv) else ""
+        note = " ".join(argv[i + 2:]) if i + 2 < len(argv) else ""
+        return cmd_set_note("weeks", day_text, note)
+    if "--set-day-note" in argv:
+        i = argv.index("--set-day-note")
+        day_text = argv[i + 1] if i + 1 < len(argv) else ""
+        note = " ".join(argv[i + 2:]) if i + 2 < len(argv) else ""
+        return cmd_set_note("days", day_text, note)
+    if "--set-repo-emails" in argv:
+        i = argv.index("--set-repo-emails")
+        repo = argv[i + 1] if i + 1 < len(argv) else ""
+        emails = argv[i + 2] if i + 2 < len(argv) else ""
+        return cmd_set_repo_emails(repo, emails)
+    if "--set-ignore" in argv:
+        i = argv.index("--set-ignore")
+        return cmd_set_ignore(argv[i + 1] if i + 1 < len(argv) else "")
     if "--install-timer" in argv:
         return install_timer(prefix, run_systemctl=use_systemd)
     if "--uninstall-timer" in argv:

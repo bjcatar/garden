@@ -41,8 +41,11 @@ Panel {
     openRepos: [],
     subject: ({ pattern: "", isDefault: true }),
     hardSkipNote: "",
-    authorEmails: []
+    authorEmails: [],
+    repoEmails: []
   })
+  property string viewedWeek: ""
+  property string emailRepo: ""
   property int dataRev: 0
   property var last7: []
   property var weeks: []
@@ -78,6 +81,16 @@ Panel {
     return report && typeof report === "object" ? report : null
   }
   readonly property var weekReport: activityReport && activityReport.week ? activityReport.week : null
+  readonly property var shownWeek: {
+    var _ = dataRev
+    var current = weekReport
+    if (!current) return null
+    if (!viewedWeek || viewedWeek === current.start) return current
+    var earlier = activityReport ? activityReport.earlier : null
+    if (earlier && earlier[viewedWeek]) return earlier[viewedWeek]
+    return current
+  }
+  readonly property bool weekAtCurrent: !viewedWeek || !weekReport || viewedWeek === weekReport.start
   readonly property var projectRows: activityReport && activityReport.projects ? activityReport.projects : []
 
   function stepView(delta) {
@@ -91,8 +104,25 @@ Panel {
     selectedProject = ""
   }
 
+  function shiftWeek(viewedStart, currentStart, delta, earliestStart) {
+    return Heatmap.shiftWeek(viewedStart, currentStart, delta, earliestStart)
+  }
+
+  function moveWeek(delta) {
+    var current = root.weekReport
+    if (!current || !current.start) return
+    var earliest = (root.snapshot.range && root.snapshot.range.start) ? root.snapshot.range.start : current.start
+    var next = root.shiftWeek(root.viewedWeek || current.start, current.start, delta, earliest)
+    if (!next || next === current.start) {
+      root.viewedWeek = ""
+      return
+    }
+    var earlier = root.activityReport ? root.activityReport.earlier : null
+    if (earlier && earlier[next]) root.viewedWeek = next
+  }
+
   function weekCopyHint() {
-    var week = root.weekReport
+    var week = root.shownWeek
     if (week && typeof week.copyHint === "string" && week.copyHint.length)
       return week.copyHint
     return "Copies a Markdown week note after a scan."
@@ -108,7 +138,7 @@ Panel {
   }
 
   function copyWeek() {
-    var markdown = root.weekReport ? root.weekReport.markdown : ""
+    var markdown = root.shownWeek ? root.shownWeek.markdown : ""
     if (typeof markdown !== "string" || markdown.indexOf("# This week\n") !== 0) {
       weekCopied = false
       root.gardenNotify("This week fills in after a scan.")
@@ -153,6 +183,7 @@ Panel {
       yearPlaced = true
       settingsOpen = false
       panelView = "year"
+      viewedWeek = ""
       selectedProject = ""
       pinToday = true
       selectedDate = todayIso
@@ -168,6 +199,13 @@ Panel {
       if (rootField) rootField.focus = false
       setCenterHoverRevealSuppressed(false)
     }
+  }
+
+  onViewedWeekChanged: syncNoteField()
+  onSelectedDateChanged: syncDayNote()
+  onDataRevChanged: {
+    syncNoteField()
+    syncDayNote()
   }
 
   onSettingsOpenChanged: {
@@ -240,7 +278,7 @@ Panel {
   }
 
   function applySnapshot(parsed) {
-    var previousNote = root.weekReport ? (root.weekReport.markdown || "") : ""
+    var previousNote = root.shownWeek ? (root.shownWeek.markdown || "") : ""
     var previousResume = root.weekReport ? (root.weekReport.resume || "") : ""
     snapshot = parsed && typeof parsed === "object" ? parsed : {}
     var range = snapshot.range || {}
@@ -255,7 +293,11 @@ Panel {
       pinToday = false
     }
     dataRev++
-    var nextNote = root.weekReport ? (root.weekReport.markdown || "") : ""
+    if (viewedWeek && weekReport && viewedWeek !== weekReport.start) {
+      var earlierWeeks = activityReport ? activityReport.earlier : null
+      if (!earlierWeeks || !earlierWeeks[viewedWeek]) viewedWeek = ""
+    }
+    var nextNote = root.shownWeek ? (root.shownWeek.markdown || "") : ""
     var nextResume = root.weekReport ? (root.weekReport.resume || "") : ""
     if (nextNote !== previousNote) weekCopied = false
     if (nextResume !== previousResume) resumeCopied = false
@@ -324,6 +366,46 @@ Panel {
 
   function unmuteStored(stored) {
     root.runSettings("unmute", ["--unmute", stored])
+  }
+
+  function syncNoteField() {
+    if (noteField && noteField.activeFocus) return
+    var week = root.shownWeek
+    if (noteField) noteField.text = week && typeof week.note === "string" ? week.note : ""
+  }
+
+  function syncDayNote() {
+    if (dayNoteField && dayNoteField.activeFocus) return
+    var notes = root.snapshot && root.snapshot.dayNotes
+    var text = ""
+    if (notes && root.selectedDate && typeof notes[root.selectedDate] === "string")
+      text = notes[root.selectedDate]
+    if (dayNoteField) dayNoteField.text = text
+  }
+
+  function saveWeekNote() {
+    var week = root.shownWeek
+    if (!week || !week.start || noteProc.running) return
+    noteProc.command = ["python3", "-u", root.scanBin(), "--set-week-note", week.start, noteField ? noteField.text : ""]
+    noteProc.running = true
+  }
+
+  function saveDayNote() {
+    if (!root.selectedDate || noteProc.running) return
+    noteProc.command = ["python3", "-u", root.scanBin(), "--set-day-note", root.selectedDate, dayNoteField ? dayNoteField.text : ""]
+    noteProc.running = true
+  }
+
+  function saveRepoEmails() {
+    var repo = emailRepoField ? emailRepoField.text.trim() : ""
+    if (!repo) return
+    root.runSettings("email", ["--set-repo-emails", repo, emailField ? emailField.text : ""])
+  }
+
+  function saveIgnore() {
+    var pattern = ignoreField ? ignoreField.text.trim() : ""
+    if (!pattern) return
+    root.runSettings("ignore", ["--set-ignore", pattern])
   }
 
   function rootNote(token) {
@@ -484,6 +566,17 @@ Panel {
   }
 
   Process {
+    id: noteProc
+    onExited: function(code) {
+      if (code !== 0) {
+        root.scanHint = "Could not save the note."
+        return
+      }
+      if (dataFile) dataFile.reload()
+    }
+  }
+
+  Process {
     id: timerProc
     onExited: function(code) {
       if (code !== 0) {
@@ -517,7 +610,12 @@ Panel {
     PanelKeyCatcher {
       id: keyCatcher
       anchors.fill: parent
-      blocked: !!(rootField && rootField.activeFocus)
+      blocked: (rootField && rootField.activeFocus)
+        || (noteField && noteField.activeFocus)
+        || (dayNoteField && dayNoteField.activeFocus)
+        || (emailRepoField && emailRepoField.activeFocus)
+        || (emailField && emailField.activeFocus)
+        || (ignoreField && ignoreField.activeFocus)
       onCloseRequested: root.close()
       onTabRequested: function(direction) { root.switchPanel(direction) }
       onActivateRequested: root.refresh()
@@ -613,7 +711,18 @@ Panel {
           }
 
           Text {
-            visible: !root.settingsOpen && (root.snapshot.fileFailures || []).length > 0
+            visible: root.panelView === "year" && !root.settingsOpen
+            width: parent.width - parent.leftPadding - parent.rightPadding
+            textFormat: Text.PlainText
+            text: root.scanStatusLine()
+            color: root.dim
+            wrapMode: Text.WordWrap
+            font.pixelSize: Style.font.caption
+            font.family: root.contentFontFamily
+          }
+
+          Text {
+            visible: !root.settingsOpen && (root.snapshot.fileFailures || []).length > 0 && (root.panelView !== "year" || !root.snapshot.scanStatus)
             width: parent.width - parent.leftPadding - parent.rightPadding
             textFormat: Text.PlainText
             text: "Files failed in " + (root.snapshot.fileFailures || []).join(", ")
@@ -746,11 +855,51 @@ Panel {
             width: parent.width - parent.leftPadding - parent.rightPadding
             spacing: Style.space(8)
 
+            Row {
+              width: parent.width
+              spacing: Style.space(12)
+              Text {
+                text: "Previous"
+                color: root.accent
+                font.family: root.contentFontFamily
+                font.pixelSize: Style.font.bodySmall
+                font.bold: true
+                MouseArea {
+                  anchors.fill: parent
+                  cursorShape: Qt.PointingHandCursor
+                  onClicked: root.moveWeek(-1)
+                }
+              }
+              Text {
+                text: {
+                  var week = root.shownWeek
+                  if (!week || !week.start) return ""
+                  return week.start + " to " + (week.end || "")
+                }
+                color: root.dim
+                font.family: root.contentFontFamily
+                font.pixelSize: Style.font.caption
+              }
+              Text {
+                text: "Next"
+                color: root.weekAtCurrent ? root.dim : root.accent
+                font.family: root.contentFontFamily
+                font.pixelSize: Style.font.bodySmall
+                font.bold: true
+                MouseArea {
+                  anchors.fill: parent
+                  enabled: !root.weekAtCurrent
+                  cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
+                  onClicked: root.moveWeek(1)
+                }
+              }
+            }
+
             Text {
               width: parent.width
               text: {
                 var _ = root.dataRev
-                return root.weekReport ? (root.weekReport.headline || "") : "This week fills in after a scan."
+                return root.shownWeek ? (root.shownWeek.headline || "") : "This week fills in after a scan."
               }
               color: root.contentForeground
               font.family: root.contentFontFamily
@@ -806,9 +955,9 @@ Panel {
 
             Row {
               spacing: 6
-              visible: !!root.weekReport
+              visible: !!root.shownWeek
               Repeater {
-                model: root.weekReport ? root.weekReport.days : []
+                model: root.shownWeek ? root.shownWeek.days : []
                 Column {
                   required property var modelData
                   spacing: 3
@@ -850,7 +999,7 @@ Panel {
             }
 
             Repeater {
-              model: root.weekReport ? root.weekReport.spans : []
+              model: root.shownWeek ? root.shownWeek.spans : []
               Text {
                 required property var modelData
                 width: weekBlock.width
@@ -864,7 +1013,7 @@ Panel {
             }
 
             Text {
-              visible: !!(root.weekReport && root.weekReport.recentCommits && root.weekReport.recentCommits.length)
+              visible: !!(root.shownWeek && root.shownWeek.recentCommits && root.shownWeek.recentCommits.length)
               text: "Recent commits"
               color: root.contentForeground
               font.family: root.contentFontFamily
@@ -873,7 +1022,7 @@ Panel {
             }
 
             Repeater {
-              model: (root.weekReport && root.weekReport.recentCommits) ? root.weekReport.recentCommits : []
+              model: (root.shownWeek && root.shownWeek.recentCommits) ? root.shownWeek.recentCommits : []
               Text {
                 required property var modelData
                 width: weekBlock.width
@@ -883,6 +1032,38 @@ Panel {
                 font.family: root.contentFontFamily
                 font.pixelSize: Style.font.caption
                 elide: Text.ElideRight
+              }
+            }
+
+            Row {
+              width: parent.width
+              spacing: Style.space(8)
+              TextField {
+                id: noteField
+                width: parent.width - Style.space(72)
+                placeholderText: "Note for this week"
+                foreground: root.contentForeground
+                font.family: root.contentFontFamily
+                font.pixelSize: Style.font.caption
+                horizontalPadding: Style.spacing.controlGap
+                verticalPadding: Style.spacing.controlPaddingY
+                activeFocusOnTab: false
+                onAccepted: root.saveWeekNote()
+                Keys.onEscapePressed: root.close()
+              }
+              Text {
+                text: "Save"
+                color: root.accent
+                font.family: root.contentFontFamily
+                font.pixelSize: Style.font.bodySmall
+                font.bold: true
+                anchors.verticalCenter: parent.verticalCenter
+                MouseArea {
+                  anchors.fill: parent
+                  cursorShape: Qt.PointingHandCursor
+                  enabled: !noteProc.running
+                  onClicked: root.saveWeekNote()
+                }
               }
             }
           }
@@ -924,7 +1105,7 @@ Panel {
                 Text {
                   width: parent.width
                   textFormat: Text.PlainText
-                  text: projectRow.modelData.name
+                  text: projectRow.modelData.leftOff || projectRow.modelData.name
                   color: root.selectedProject === projectRow.modelData.name ? root.accent : root.contentForeground
                   font.family: root.contentFontFamily
                   font.pixelSize: Style.font.bodySmall
@@ -1263,11 +1444,45 @@ Panel {
                 var bits = [label]
                 if (info.git) bits.push(info.git + " commit" + (info.git === 1 ? "" : "s"))
                 if (info.file) bits.push(info.file + " file" + (info.file === 1 ? "" : "s"))
+                if (info.move) bits.push(info.move)
                 var repos = info.repos || []
                 if (repos.length) bits.push(repos.join(", "))
                 lines.push(bits.join(" · "))
               }
               return lines.join("\n")
+            }
+          }
+
+          Row {
+            visible: root.panelView === "year" && !root.settingsOpen && root.selectedDate !== ""
+            width: parent.width - parent.leftPadding - parent.rightPadding
+            spacing: Style.space(8)
+            TextField {
+              id: dayNoteField
+              width: parent.width - Style.space(72)
+              placeholderText: "Note for this day"
+              foreground: root.contentForeground
+              font.family: root.contentFontFamily
+              font.pixelSize: Style.font.caption
+              horizontalPadding: Style.spacing.controlGap
+              verticalPadding: Style.spacing.controlPaddingY
+              activeFocusOnTab: false
+              onAccepted: root.saveDayNote()
+              Keys.onEscapePressed: root.close()
+            }
+            Text {
+              text: "Save"
+              color: root.accent
+              font.family: root.contentFontFamily
+              font.pixelSize: Style.font.bodySmall
+              font.bold: true
+              anchors.verticalCenter: parent.verticalCenter
+              MouseArea {
+                anchors.fill: parent
+                cursorShape: Qt.PointingHandCursor
+                enabled: !noteProc.running
+                onClicked: root.saveDayNote()
+              }
             }
           }
 
@@ -1481,6 +1696,104 @@ Panel {
               font.family: root.contentFontFamily
               font.pixelSize: Style.font.caption
               wrapMode: Text.WordWrap
+            }
+
+            Repeater {
+              model: root.sheet.repoEmails || []
+              Text {
+                required property var modelData
+                width: settingsBlock.width
+                textFormat: Text.PlainText
+                text: (modelData.repo || "") + " · " + (modelData.emails || []).join(", ")
+                color: root.dim
+                font.family: root.contentFontFamily
+                font.pixelSize: Style.font.caption
+                wrapMode: Text.WordWrap
+                MouseArea {
+                  anchors.fill: parent
+                  cursorShape: Qt.PointingHandCursor
+                  onClicked: {
+                    if (emailRepoField) emailRepoField.text = modelData.repo || ""
+                    if (emailField) emailField.text = (modelData.emails || []).join(", ")
+                  }
+                }
+              }
+            }
+
+            Row {
+              width: parent.width
+              spacing: Style.space(8)
+              TextField {
+                id: emailRepoField
+                width: Math.floor(parent.width * 0.42)
+                placeholderText: "Project label"
+                foreground: root.contentForeground
+                font.family: root.contentFontFamily
+                font.pixelSize: Style.font.caption
+                horizontalPadding: Style.spacing.controlGap
+                verticalPadding: Style.spacing.controlPaddingY
+                activeFocusOnTab: false
+                Keys.onEscapePressed: root.close()
+              }
+              TextField {
+                id: emailField
+                width: parent.width - emailRepoField.width - Style.space(88)
+                placeholderText: "name@email"
+                foreground: root.contentForeground
+                font.family: root.contentFontFamily
+                font.pixelSize: Style.font.caption
+                horizontalPadding: Style.spacing.controlGap
+                verticalPadding: Style.spacing.controlPaddingY
+                activeFocusOnTab: false
+                onAccepted: root.saveRepoEmails()
+                Keys.onEscapePressed: root.close()
+              }
+              Text {
+                text: "Save"
+                color: root.accent
+                font.family: root.contentFontFamily
+                font.pixelSize: Style.font.bodySmall
+                font.bold: true
+                anchors.verticalCenter: parent.verticalCenter
+                MouseArea {
+                  anchors.fill: parent
+                  cursorShape: Qt.PointingHandCursor
+                  enabled: !settingsProc.running
+                  onClicked: root.saveRepoEmails()
+                }
+              }
+            }
+
+            Row {
+              width: parent.width
+              spacing: Style.space(8)
+              TextField {
+                id: ignoreField
+                width: parent.width - Style.space(72)
+                placeholderText: "Ignored subject pattern"
+                foreground: root.contentForeground
+                font.family: root.contentFontFamily
+                font.pixelSize: Style.font.caption
+                horizontalPadding: Style.spacing.controlGap
+                verticalPadding: Style.spacing.controlPaddingY
+                activeFocusOnTab: false
+                onAccepted: root.saveIgnore()
+                Keys.onEscapePressed: root.close()
+              }
+              Text {
+                text: "Save"
+                color: root.accent
+                font.family: root.contentFontFamily
+                font.pixelSize: Style.font.bodySmall
+                font.bold: true
+                anchors.verticalCenter: parent.verticalCenter
+                MouseArea {
+                  anchors.fill: parent
+                  cursorShape: Qt.PointingHandCursor
+                  enabled: !settingsProc.running
+                  onClicked: root.saveIgnore()
+                }
+              }
             }
 
             Repeater {
