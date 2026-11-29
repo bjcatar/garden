@@ -233,6 +233,10 @@ ShellRoot {
         check(!otherWindow.open, "Other KeyboardPanel stayed open after dismiss")
         check(!child.focusPrimed, "Exclusive prime stayed latched")
         check(!otherWindow.focusPrimed, "Other Exclusive prime stayed latched")
+        check(garden.shiftWeek("2026-10-19", "2026-10-19", 1, "2026-09-07") === "2026-10-19", "Next moved past the current week")
+        check(garden.shiftWeek("2026-10-19", "2026-10-19", -1, "2026-09-07") === "2026-10-12", "Previous week did not move back")
+        check(garden.shiftWeek("2026-10-12", "2026-10-19", 1, "2026-09-07") === "2026-10-19", "Next did not return to the current week")
+        check(garden.shiftWeek("2026-09-07", "2026-10-19", -1, "2026-09-07") === "2026-09-07", "Previous moved before the earliest week")
         console.log("GARDEN_TEST_PASS")
       } catch (e) {
         console.error("GARDEN_TEST_FAIL", e)

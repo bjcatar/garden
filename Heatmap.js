@@ -93,6 +93,28 @@ function monthLabels(weeks) {
   return labels
 }
 
+function mondayOnOrBefore(iso) {
+  var d = parseIso(iso)
+  d.setDate(d.getDate() - ((d.getDay() + 6) % 7))
+  return isoLocal(d)
+}
+
+function shiftWeek(viewedStart, currentStart, delta, earliestStart) {
+  var current = mondayOnOrBefore(currentStart)
+  var viewed = viewedStart ? mondayOnOrBefore(viewedStart) : current
+  if (viewed > current) viewed = current
+  if (!delta) return viewed
+  var d = parseIso(viewed)
+  d.setDate(d.getDate() + (delta * 7))
+  var next = isoLocal(d)
+  if (next > current) return current
+  if (earliestStart) {
+    var earliest = mondayOnOrBefore(earliestStart)
+    if (next < earliest) return viewed
+  }
+  return next
+}
+
 function todayView(scannedDate, localDate, headline, rangeEnd) {
   if (scannedDate && localDate && scannedDate !== localDate) {
     return { date: localDate, headline: "Last scan " + scannedDate, current: false }

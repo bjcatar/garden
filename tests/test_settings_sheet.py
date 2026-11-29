@@ -123,7 +123,7 @@ class SettingsSheetTests(unittest.TestCase):
         self.assertEqual(sheet["hardSkipNote"], NOTE)
         self.assertEqual(
             set(sheet),
-            {"version", "roots", "offers", "mutes", "openRepos", "subject", "hardSkipNote", "authorEmails"},
+            {"version", "roots", "offers", "mutes", "openRepos", "subject", "hardSkipNote", "authorEmails", "repoEmails"},
         )
         self.assertEqual(sheet["authorEmails"], [])
 

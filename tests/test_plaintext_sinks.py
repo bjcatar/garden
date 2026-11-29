@@ -27,6 +27,9 @@ _REPO_OR_PATH_BINDINGS = (
     "modelData.display",
     "modelData.stored",
     "modelData.hits",
+    "modelData.repo",
+    "modelData.emails",
+    "modelData.leftOff",
     ".repos",
     "sheet.subject",
     "fileLabel",
@@ -266,7 +269,7 @@ class PlainTextSinkTests(unittest.TestCase):
         panel = untrusted_items(ROOT / "Panel.qml")
         self.assertEqual(
             len(panel),
-            13,
+            14,
             "\n".join(f"{line}: {binding[:80]}" for line, _item, binding in panel),
         )
         missing = [
