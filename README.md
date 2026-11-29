@@ -6,6 +6,8 @@ Not GitHub.com. Not the Agents token meter. A square is a **half-hour with a fil
 
 Apple Silicon / arm64 (aarch64) is supported: pure Python and QML, no native binaries.
 
+External dependencies: none beyond Omarchy. The scanner uses the Python 3 standard library. The panel is QML on the Quickshell runtime Omarchy already runs. Garden does not install packages and does not use the network.
+
 ## Install
 
 ```bash
@@ -84,8 +86,11 @@ Agent token totals are **not** squares and are not shown in the panel.
 | `~/.local/state/omarchy/garden/settings.json` | Roots, mutes, emails |
 | `~/.local/state/omarchy/garden/ledger.jsonl` | File, git, and agent events |
 | `~/.local/state/omarchy/garden/state.json` | File-walk windows and the last scan |
+| `~/.local/state/omarchy/garden/notes.json` | Week and day notes you save from the panel |
 | `~/.local/state/omarchy/garden/this-week.md` | Week note from `garden-scan --write-week` |
 | `~/.config/systemd/user/garden-scan.{service,timer}` | 15-minute scan (from `--install-timer`) |
+
+The state directory is mode `0700`. The files in it are mode `0600`. Garden creates them at those modes.
 
 ## Agents
 

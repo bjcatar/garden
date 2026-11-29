@@ -226,6 +226,86 @@ class StateFileTests(unittest.TestCase):
             scan.with_lock(lambda: None)
             self.assertEqual(stat.S_IMODE(scan.LOCK_PATH.stat().st_mode), 0o600)
 
+    def test_private_modes_hold_when_umask_is_open(self):
+        previous = os.umask(0)
+        try:
+            with tempfile.TemporaryDirectory() as raw:
+                state = Path(raw) / "garden"
+                self._use_state(state)
+                scan.atomic_replace(state / "settings.json", "one\n")
+                scan.append_ledger([{"type": "file", "day": "2026-11-28", "slot": 1, "repo": "g", "path": "a.py"}])
+                scan.with_lock(lambda: None)
+                self.assertEqual(stat.S_IMODE(state.stat().st_mode), 0o700)
+                self.assertEqual(stat.S_IMODE((state / "settings.json").stat().st_mode), 0o600)
+                self.assertEqual(stat.S_IMODE(scan.LEDGER_PATH.stat().st_mode), 0o600)
+                self.assertEqual(stat.S_IMODE(scan.LOCK_PATH.stat().st_mode), 0o600)
+        finally:
+            os.umask(previous)
+
+    def test_symlink_state_is_not_a_write_target(self):
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            outside = base / "outside"
+            outside.mkdir()
+            secret = outside / "secret"
+            secret.write_text("keep\n", encoding="utf-8")
+            os.chmod(secret, 0o644)
+            link = base / "garden"
+            link.symlink_to(outside, target_is_directory=True)
+            self._use_state(link)
+            with self.assertRaises(OSError):
+                scan.atomic_replace(link / "settings.json", "nope\n")
+            self.assertEqual(secret.read_text(encoding="utf-8"), "keep\n")
+            self.assertEqual(list(outside.iterdir()), [secret])
+            self.assertEqual(stat.S_IMODE(secret.stat().st_mode), 0o644)
+
+            parent = base / "via"
+            parent.symlink_to(outside, target_is_directory=True)
+            nested = parent / "garden"
+            self._use_state(nested)
+            with self.assertRaises(OSError):
+                scan._private_dir(nested)
+            self.assertFalse((outside / "garden").exists())
+
+            state = base / "real"
+            state.mkdir()
+            self._use_state(state)
+            ledger = state / "ledger.jsonl"
+            ledger.symlink_to(secret)
+            with self.assertRaises(OSError):
+                scan.append_ledger([{"type": "file", "day": "2026-11-28", "slot": 1, "repo": "g", "path": "a.py"}])
+            self.assertEqual(secret.read_text(encoding="utf-8"), "keep\n")
+            notes = state / "notes.json"
+            notes.symlink_to(secret)
+            scan.atomic_replace(notes, "{}\n")
+            self.assertEqual(secret.read_text(encoding="utf-8"), "keep\n")
+            self.assertFalse(notes.is_symlink())
+            self.assertEqual(notes.read_text(encoding="utf-8"), "{}\n")
+            heatmap = state / "heatmap.json"
+            heatmap.symlink_to(secret)
+            scan.tighten_state_files()
+            self.assertEqual(stat.S_IMODE(secret.stat().st_mode), 0o644)
+
+    def test_git_listing_cannot_leave_the_repo(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            repo = root / "repo"
+            repo.mkdir()
+            (repo / "src.py").write_text("x\n", encoding="utf-8")
+            outside = root / "outside.py"
+            outside.write_text("y\n", encoding="utf-8")
+            listing = "../outside.py\0src.py\0/etc/passwd\0foo/../../outside.py\0"
+            events = scan._parse_file_listing(listing, repo, 0)
+            self.assertEqual({event["path"] for event in events}, {"src.py"})
+
+    def _use_state(self, state: Path) -> None:
+        scan.STATE_DIR = state
+        scan.SETTINGS_PATH = state / "settings.json"
+        scan.HEATMAP_PATH = state / "heatmap.json"
+        scan.STATE_PATH = state / "state.json"
+        scan.LEDGER_PATH = state / "ledger.jsonl"
+        scan.LOCK_PATH = state / "scan.lock"
+
 
 class AgentSourceTests(unittest.TestCase):
     def setUp(self):

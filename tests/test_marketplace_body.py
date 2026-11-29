@@ -22,6 +22,17 @@ ACK = (
 )
 
 
+def in_git_work_tree() -> bool:
+    proc = subprocess.run(
+        ["git", "rev-parse", "--is-inside-work-tree"],
+        cwd=ROOT,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    return proc.returncode == 0 and proc.stdout.strip() == "true"
+
+
 def run(*args: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         ["bash", str(SCRIPT), *args],
@@ -74,6 +85,8 @@ class MarketplaceBodyTests(unittest.TestCase):
         self.assertEqual(proc.stdout, expected_body(EXAMPLE_SHA))
 
     def test_default_sha_is_head(self):
+        if not in_git_work_tree():
+            self.skipTest("not a git work tree")
         head = subprocess.check_output(
             ["git", "rev-parse", "HEAD"], cwd=ROOT, text=True
         ).strip()
@@ -82,6 +95,8 @@ class MarketplaceBodyTests(unittest.TestCase):
         self.assertEqual(proc.stdout, expected_body(head))
 
     def test_title_uses_the_commit_manifest(self):
+        if not in_git_work_tree():
+            self.skipTest("not a git work tree")
         head = subprocess.check_output(
             ["git", "rev-parse", "HEAD"], cwd=ROOT, text=True
         ).strip()
