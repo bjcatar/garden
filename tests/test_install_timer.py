@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import importlib.machinery
 import importlib.util
+import os
+import stat
 import tempfile
 import unittest
 from pathlib import Path
@@ -56,6 +58,30 @@ class InstallTimerTests(unittest.TestCase):
             dest = Path(raw) / "user"
             dest.mkdir()
             self.assertEqual(scan.uninstall_timer(dest, run_systemctl=False), 0)
+
+    def test_install_rejects_a_path_that_would_change_the_unit(self):
+        orig = scan.PLUGIN_ROOT
+        try:
+            for text in ("/tmp/garden\nExecStart=/bin/true", "/tmp/garden%h"):
+                scan.PLUGIN_ROOT = Path(text)
+                with tempfile.TemporaryDirectory() as raw:
+                    dest = Path(raw) / "user"
+                    self.assertEqual(scan.install_timer(dest, run_systemctl=False), 1)
+                    self.assertFalse((dest / "garden-scan.service").exists())
+        finally:
+            scan.PLUGIN_ROOT = orig
+
+    def test_unit_file_is_private_enough_when_umask_is_open(self):
+        previous = os.umask(0)
+        try:
+            with tempfile.TemporaryDirectory() as raw:
+                dest = Path(raw) / "user"
+                self.assertEqual(scan.install_timer(dest, run_systemctl=False), 0)
+                mode = stat.S_IMODE((dest / "garden-scan.service").stat().st_mode)
+                self.assertEqual(mode & 0o022, 0)
+                self.assertEqual(stat.S_IMODE(dest.stat().st_mode) & 0o022, 0)
+        finally:
+            os.umask(previous)
 
     def test_install_reports_systemctl_failure(self):
         orig = scan._systemctl_user

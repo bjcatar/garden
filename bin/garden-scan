@@ -72,22 +72,76 @@ def load_state() -> Dict[str, Any]:
     return data if isinstance(data, dict) else {}
 
 
+def _mkdir_mode(path: Path, mode: int, *, refuse_symlinks: bool = False) -> None:
+    """Create missing directories at mode. umask cannot add bits that mode lacks."""
+    missing: List[Path] = []
+    current = path
+    while True:
+        try:
+            st = current.lstat()
+        except FileNotFoundError:
+            missing.append(current)
+            parent = current.parent
+            if parent == current:
+                break
+            current = parent
+            continue
+        if refuse_symlinks and (stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode)):
+            raise OSError(f"state path is not a directory: {current}")
+        break
+    for directory in reversed(missing):
+        try:
+            os.mkdir(directory, mode)
+        except FileExistsError:
+            if not refuse_symlinks:
+                continue
+            st = directory.lstat()
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+                raise OSError(f"state path is not a directory: {directory}")
+
+
+def _open_nofollow(path: Path, flags: int, mode: int = 0) -> int:
+    return os.open(path, flags | os.O_NOFOLLOW, mode)
+
+
 def _private_dir(path: Path) -> None:
-    path.mkdir(parents=True, exist_ok=True)
-    os.chmod(path, 0o700)
+    """Own the state directory at 0700. A symlink is refused, not followed."""
+    path = Path(path)
+    try:
+        st = path.lstat()
+    except FileNotFoundError:
+        _mkdir_mode(path, 0o700, refuse_symlinks=True)
+        st = path.lstat()
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        raise OSError(f"state path is not a directory: {path}")
+    fd = _open_nofollow(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fchmod(fd, 0o700)
+    finally:
+        os.close(fd)
 
 
 def notes_path() -> Path:
     return STATE_DIR / "notes.json"
 
 
+def _chmod_private_file(path: Path) -> None:
+    """Tighten a regular state file. A symlink is left alone."""
+    try:
+        fd = _open_nofollow(path, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return
+        os.fchmod(fd, 0o600)
+    finally:
+        os.close(fd)
+
+
 def tighten_state_files() -> None:
     """Make the state directory and existing state files private, including leftovers from older installs."""
     _private_dir(STATE_DIR)
-    try:
-        root = STATE_DIR.resolve()
-    except OSError:
-        root = STATE_DIR
     candidates = [
         SETTINGS_PATH,
         HEATMAP_PATH,
@@ -103,13 +157,20 @@ def tighten_state_files() -> None:
         if key in seen:
             continue
         seen.add(key)
-        try:
-            if not path.is_file():
-                continue
-            path.resolve().relative_to(root)
-        except (OSError, ValueError):
-            continue
-        os.chmod(path, 0o600)
+        _chmod_private_file(path)
+
+
+def _write_private(path: Path, text: str, mode: int) -> None:
+    fd = _open_nofollow(
+        path,
+        os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
+        mode,
+    )
+    try:
+        os.fchmod(fd, mode)
+        os.write(fd, text.encode("utf-8"))
+    finally:
+        os.close(fd)
 
 
 def atomic_replace(path: Path, text: str) -> None:
@@ -126,7 +187,11 @@ def atomic_replace(path: Path, text: str) -> None:
         tmp.write(text)
         tmp.close()
         os.replace(tmp.name, path)
-        os.chmod(path, 0o600)
+        fd = _open_nofollow(path, os.O_RDONLY)
+        try:
+            os.fchmod(fd, 0o600)
+        finally:
+            os.close(fd)
     finally:
         if not tmp.closed:
             tmp.close()
@@ -263,13 +328,28 @@ def _skipped_listing_path(rel: str) -> bool:
     return any(part in SKIP_DIR_NAMES for part in Path(rel).parts[:-1])
 
 
+def _contained_repo_file(repo: Path, rel: str) -> Optional[Path]:
+    """A git listing path that stays inside repo. Absolute paths and .. are dropped."""
+    if not rel or "\x00" in rel:
+        return None
+    candidate = Path(rel)
+    if candidate.is_absolute() or ".." in candidate.parts:
+        return None
+    path = repo / candidate
+    try:
+        path.relative_to(repo)
+    except ValueError:
+        return None
+    return path
+
+
 def _parse_file_listing(listing: str, repo: Path, since_ts: float) -> List[Dict[str, Any]]:
     events: List[Dict[str, Any]] = []
     for rel in listing.split("\0"):
         if not rel or _skipped_listing_path(rel):
             continue
-        path = repo / rel
-        if not g.is_code_file(path):
+        path = _contained_repo_file(repo, rel)
+        if path is None or not g.is_code_file(path):
             continue
         try:
             st = path.lstat()
@@ -425,10 +505,19 @@ def append_ledger(events: List[Dict[str, Any]]) -> None:
     if not events:
         return
     _private_dir(STATE_DIR)
-    with LEDGER_PATH.open("a", encoding="utf-8") as fh:
-        for event in events:
-            fh.write(json.dumps(event, separators=(",", ":")) + "\n")
-    os.chmod(LEDGER_PATH, 0o600)
+    payload = "".join(json.dumps(event, separators=(",", ":")) + "\n" for event in events)
+    fd = _open_nofollow(
+        LEDGER_PATH,
+        os.O_WRONLY | os.O_CREAT | os.O_APPEND,
+        0o600,
+    )
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError("ledger is not a regular file")
+        os.fchmod(fd, 0o600)
+        os.write(fd, payload.encode("utf-8"))
+    finally:
+        os.close(fd)
 
 
 def load_ledger() -> List[Dict[str, Any]]:
@@ -790,10 +879,15 @@ def scan() -> Dict[str, Any]:
 
 def with_lock(fn):
     tighten_state_files()
-    with LOCK_PATH.open("a+") as fh:
-        os.chmod(LOCK_PATH, 0o600)
-        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+    fd = _open_nofollow(LOCK_PATH, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError("lock is not a regular file")
+        os.fchmod(fd, 0o600)
+        fcntl.flock(fd, fcntl.LOCK_EX)
         return fn()
+    finally:
+        os.close(fd)
 
 
 def _heatmap_repos() -> List[Dict[str, Any]]:
@@ -1085,10 +1179,22 @@ def _systemctl_user(*args: str) -> bool:
     return result.returncode == 0
 
 
+def _service_root() -> str:
+    """Plugin path written into the user unit. Control characters and % would change the unit."""
+    text = str(PLUGIN_ROOT)
+    if not text or any(ord(ch) < 32 or ch == "%" for ch in text):
+        return ""
+    return text
+
+
 def install_timer(dest: Optional[Path] = None, run_systemctl: bool = True) -> int:
     src = _unit_src()
+    root_text = _service_root()
+    if not root_text:
+        print("unsafe-plugin-path")
+        return 1
     dest_dir = Path(dest) if dest is not None else _default_user_unit_dir()
-    dest_dir.mkdir(parents=True, exist_ok=True)
+    _mkdir_mode(dest_dir, 0o755)
     for name in UNIT_FILES:
         body = src / name
         if not body.is_file():
@@ -1096,8 +1202,12 @@ def install_timer(dest: Optional[Path] = None, run_systemctl: bool = True) -> in
             return 1
         text = body.read_text(encoding="utf-8")
         if name == "garden-scan.service":
-            text = text.replace("%h/.config/omarchy/plugins/bjcatar.garden", str(PLUGIN_ROOT))
-        (dest_dir / name).write_text(text, encoding="utf-8")
+            text = text.replace("%h/.config/omarchy/plugins/bjcatar.garden", root_text)
+        try:
+            _write_private(dest_dir / name, text, 0o644)
+        except OSError:
+            print("unit-write-failed", name)
+            return 1
     if run_systemctl:
         if not _systemctl_user("daemon-reload"):
             print("systemctl-failed", "daemon-reload")
