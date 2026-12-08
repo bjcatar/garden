@@ -203,6 +203,7 @@ class FileProbeTests(unittest.TestCase):
                     probe = scan._file_probe(
                         {"roots": [str(root)], "sources": {"files": True}, "excludeRepos": []},
                         [],
+                        g.parse_scan_state(None),
                         0,
                     )
                 finally:

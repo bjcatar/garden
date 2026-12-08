@@ -20,8 +20,15 @@ CODE_SUFFIXES = {
     ".py", ".js", ".ts", ".tsx", ".jsx", ".qml", ".rs", ".go", ".c", ".h", ".cpp",
     ".java", ".kt", ".rb", ".php", ".swift", ".cs", ".sh", ".zsh", ".bash", ".md",
     ".json", ".toml", ".yml", ".yaml", ".css", ".html", ".vue", ".svelte", ".sql",
-    ".graphql",
+    ".graphql", ".ipynb",
 }
+CODE_BASENAMES = frozenset({
+    "Makefile",
+    "GNUmakefile",
+    "Dockerfile",
+    "Containerfile",
+    "Justfile",
+})
 DEFAULT_IGNORE_SUBJECT = r"^vault backup:"
 DEFAULT_SETTINGS: Dict[str, Any] = {
     "roots": ["~/Projects"],
@@ -544,8 +551,39 @@ def file_since_ts(last_sample: float, midnight: float) -> float:
     return float(midnight)
 
 
+def repo_file_since(state: ScanState, label: str, midnight: float) -> float:
+    """Since for one root. A failed root keeps the start of the missed window."""
+    since = file_since_ts(state.file_cursor, midnight)
+    prefix = label.rstrip("/") + "/"
+    for name, start in state.file_retries:
+        if start >= since:
+            continue
+        if name == label or name.startswith(prefix):
+            since = start
+    return since
+
+
+def _file_retries(raw: Any) -> tuple[tuple[str, float], ...]:
+    if not isinstance(raw, list):
+        return ()
+    found: dict[str, float] = {}
+    for pair in raw:
+        if not isinstance(pair, (list, tuple)) or len(pair) != 2:
+            continue
+        label, start = pair
+        if not isinstance(label, str) or not label or not _is_num(start):
+            continue
+        start = float(start)
+        previous = found.get(label)
+        if previous is None or start < previous:
+            found[label] = start
+    return tuple(sorted(found.items()))
+
+
 def is_code_file(path: Path) -> bool:
-    return path.suffix.lower() in CODE_SUFFIXES
+    if path.suffix.lower() in CODE_SUFFIXES:
+        return True
+    return path.name in CODE_BASENAMES
 
 
 WEEKDAYS = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
@@ -653,7 +691,7 @@ def parse_reflog(text: str, repo: str) -> Dict[tuple, str]:
     return marks
 
 
-_OBSERVED = ("file", "agent")
+_OBSERVED = ("file",)
 _KINDS = ("file", "git", "agent")
 _WEEKDAY_SHORT = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
 _WEEK_COMMIT_CAP = 8
@@ -1588,6 +1626,7 @@ class ScanState:
     agent_counts: tuple[tuple[str, int], ...]
     file_failures: tuple[str, ...] = ()
     agent_count_day: str | None = None
+    file_retries: tuple[tuple[str, float], ...] = ()
 
     def to_json(self) -> dict[str, Any]:
         """state.json object. Omits lastSampleAt and seenGit."""
@@ -1603,6 +1642,8 @@ class ScanState:
         }
         if self.file_failures:
             payload["fileFailures"] = list(self.file_failures)
+        if self.file_retries:
+            payload["fileRetries"] = [[label, start] for label, start in self.file_retries]
         if self.agent_count_day:
             payload["agentCountDay"] = self.agent_count_day
         if self.first_sample_at is not None:
@@ -1782,6 +1823,7 @@ def parse_scan_state(raw: Mapping[str, Any] | None) -> ScanState:
         agent_counts=_agent_pairs(raw.get("agentCounts") if isinstance(raw.get("agentCounts"), Mapping) else None),
         file_failures=tuple(failures),
         agent_count_day=agent_count_day,
+        file_retries=_file_retries(raw.get("fileRetries")),
     )
 
 
@@ -1794,7 +1836,11 @@ def plan_scan(
     now: float,
     midnight: float,
 ) -> ScanPlan:
-    """Next ledger rows and state. The file cursor moves only after a full file success past its since."""
+    """Next ledger rows and state.
+
+    The file cursor moves when a file probe succeeds. A named failure keeps
+    that root's since until a later read of the root succeeds.
+    """
     since = file_since_ts(state.file_cursor, midnight)
     files_mark = _probe_mark(files)
     git_mark = _probe_mark(git)
@@ -1825,10 +1871,18 @@ def plan_scan(
     agent_counts = state.agent_counts
     file_failures = state.file_failures
     agent_count_day = state.agent_count_day
+    retries = dict(state.file_retries)
 
     if files_mark == "ok":
         files_ok_at = _forward(files_ok_at, now)
-        file_failures = _probe_paths(files)
+        failed_now = _probe_paths(files)
+        file_failures = failed_now
+        for label in list(retries):
+            if label not in failed_now:
+                del retries[label]
+        for label in failed_now:
+            if label not in retries:
+                retries[label] = since
         if now > since:
             file_windows = tuple(
                 FileWindow(start, end)
@@ -1839,6 +1893,7 @@ def plan_scan(
         file_failures = _probe_paths(files)
     elif files_mark == "off":
         file_failures = ()
+        retries = {}
     if git_mark == "ok":
         git_ok_at = _forward(git_ok_at, now)
     if agents_mark == "ok" and isinstance(agents, ProbeOk):
@@ -1881,6 +1936,7 @@ def plan_scan(
             agent_counts=agent_counts,
             file_failures=file_failures,
             agent_count_day=agent_count_day,
+            file_retries=tuple(sorted(retries.items())),
         ),
     )
 
@@ -1909,25 +1965,26 @@ def _tally_events(events: Sequence[Mapping[str, Any]]) -> Dict[str, Dict[str, An
         bucket = days.setdefault(day, _empty_tally())
         slot = event.get("slot")
         if isinstance(slot, int) and not isinstance(slot, bool):
-            bucket["slots"].add(slot)
-            info = bucket["by_slot"].setdefault(slot, {"git": 0, "file": 0, "repos": set()})
             kind = event.get("type")
-            if kind == "git":
-                bucket["git_slots"].add(slot)
-                bucket["commits"] += 1
-                info["git"] += 1
-            elif kind == "file":
-                bucket["obs"].add(slot)
-                path = event.get("path") or ""
-                if path:
-                    bucket["files"].add(f"{event.get('repo') or ''}:{path}")
-                info["file"] += 1
-            elif kind == "agent":
-                bucket["obs"].add(slot)
+            if kind == "agent":
                 bucket["agents"] += 1
-            repo = event.get("repo")
-            if isinstance(repo, str) and repo:
-                info["repos"].add(repo)
+            else:
+                bucket["slots"].add(slot)
+                info = bucket["by_slot"].setdefault(slot, {"git": 0, "file": set(), "repos": set()})
+                if kind == "git":
+                    bucket["git_slots"].add(slot)
+                    bucket["commits"] += 1
+                    info["git"] += 1
+                elif kind == "file":
+                    bucket["obs"].add(slot)
+                    path = event.get("path") or ""
+                    if path:
+                        key = f"{event.get('repo') or ''}:{path}"
+                        bucket["files"].add(key)
+                        info["file"].add(key)
+                repo = event.get("repo")
+                if isinstance(repo, str) and repo:
+                    info["repos"].add(repo)
         repo = event.get("repo")
         if isinstance(repo, str) and repo:
             bucket["repos"].add(repo)
@@ -2057,7 +2114,7 @@ def cover_days(
         for index, info in sorted(bucket["by_slot"].items()):
             entry: Dict[str, Any] = {
                 "git": info["git"],
-                "file": info["file"],
+                "file": len(info["file"]),
                 "repos": sorted(info["repos"]),
             }
             if moves:

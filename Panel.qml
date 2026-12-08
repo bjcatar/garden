@@ -2,6 +2,7 @@ import QtQuick
 import Quickshell
 import Quickshell.Io
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 import "Heatmap.js" as Heatmap
 
@@ -14,15 +15,15 @@ Panel {
   property var anchorItem: null
   property var hostWidget: null
   readonly property var barIdentity: hostWidget || root
-  // Color.* is undefined when the theme singleton is shadowed or not loaded.
+  // Commons.Color is undefined when the theme singleton is shadowed or not loaded.
   readonly property color contentForeground: {
-    var value = (bar && bar.foreground !== undefined) ? bar.foreground : Color.foreground
+    var value = (bar && bar.foreground !== undefined) ? bar.foreground : Commons.Color.foreground
     return (value === undefined || value === null) ? "#cacccc" : value
   }
   readonly property color dim: Qt.darker(contentForeground, 1.55)
   readonly property string contentFontFamily: bar ? bar.fontFamily : Style.font.family
   readonly property color accent: {
-    var value = Color.accent
+    var value = Commons.Color.accent
     return (value === undefined || value === null) ? contentForeground : value
   }
 
@@ -151,7 +152,7 @@ Panel {
   }
 
   function copyResume() {
-    var markdown = root.weekReport ? root.weekReport.resume : ""
+    var markdown = root.shownWeek ? root.shownWeek.resume : ""
     if (typeof markdown !== "string" || markdown.indexOf("# Resume\n") !== 0) {
       resumeCopied = false
       root.gardenNotify("This week fills in after a scan.")
@@ -279,7 +280,7 @@ Panel {
 
   function applySnapshot(parsed) {
     var previousNote = root.shownWeek ? (root.shownWeek.markdown || "") : ""
-    var previousResume = root.weekReport ? (root.weekReport.resume || "") : ""
+    var previousResume = root.shownWeek ? (root.shownWeek.resume || "") : ""
     snapshot = parsed && typeof parsed === "object" ? parsed : {}
     var range = snapshot.range || {}
     var days = snapshot.days || {}
@@ -298,7 +299,7 @@ Panel {
       if (!earlierWeeks || !earlierWeeks[viewedWeek]) viewedWeek = ""
     }
     var nextNote = root.shownWeek ? (root.shownWeek.markdown || "") : ""
-    var nextResume = root.weekReport ? (root.weekReport.resume || "") : ""
+    var nextResume = root.shownWeek ? (root.shownWeek.resume || "") : ""
     if (nextNote !== previousNote) weekCopied = false
     if (nextResume !== previousResume) resumeCopied = false
   }
@@ -1503,6 +1504,7 @@ Panel {
 
             Text {
               width: parent.width
+              textFormat: Text.PlainText
               text: {
                 var _ = root.dataRev
                 return root.scanStatusLine()

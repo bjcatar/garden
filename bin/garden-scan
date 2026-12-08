@@ -44,6 +44,13 @@ SKIP_DIR_NAMES = {
 }
 MAX_DEPTH = 6
 GIT_TIMEOUT = 12
+_REPO_DIR_NAMES = {"build", "dist", "target", "vendor", "coverage"}
+_GIT_OVERRIDES = (
+    "core.fsmonitor=",
+    "core.hooksPath=/dev/null",
+)
+_FILTER_COMMAND_KEY = re.compile(r"^filter\.[^.]+\.(clean|smudge|process)$", re.IGNORECASE)
+_filter_blanks: Dict[str, Tuple[str, ...]] = {}
 
 
 def _read_json(path: Path, default: Any) -> Any:
@@ -217,9 +224,56 @@ def _run_cmd(cmd: List[str], timeout: int) -> Tuple[Optional[int], str, Optional
     return result.returncode, result.stdout or "", None
 
 
+def _walk_into(parent: Path, name: str) -> bool:
+    if name not in SKIP_DIR_NAMES:
+        return True
+    if name not in _REPO_DIR_NAMES:
+        return False
+    return (parent / name / ".git").exists()
+
+
+def _git_argv(repo: Optional[Path], args: List[str], extra: Tuple[str, ...] = ()) -> List[str]:
+    cmd = ["git"]
+    for item in (*_GIT_OVERRIDES, *extra):
+        cmd.extend(("-c", item))
+    if repo is not None:
+        cmd.extend(("-C", str(repo)))
+    cmd.extend(args)
+    return cmd
+
+
+def _filter_command_blanks(repo: Path) -> Optional[Tuple[str, ...]]:
+    key = str(repo)
+    cached = _filter_blanks.get(key)
+    if cached is not None:
+        return cached
+    code, stdout, failure = _run_cmd(
+        _git_argv(repo, ["config", "--local", "--get-regexp", r"^filter\."]),
+        4,
+    )
+    if failure is not None or code is None:
+        return None
+    blanks: List[str] = []
+    if code == 0:
+        for line in stdout.splitlines():
+            name = line.split(" ", 1)[0]
+            if _FILTER_COMMAND_KEY.match(name):
+                blanks.append(name + "=")
+    elif code != 1:
+        return ()
+    found = tuple(dict.fromkeys(blanks))
+    _filter_blanks[key] = found
+    return found
+
+
 def _git_run(repo: Optional[Path], args: List[str], timeout: int = GIT_TIMEOUT) -> Tuple[Optional[int], str, Optional[str]]:
-    cmd = ["git"] if repo is None else ["git", "-C", str(repo)]
-    return _run_cmd(cmd + args, timeout)
+    extra: Tuple[str, ...] = ()
+    if repo is not None:
+        blanks = _filter_command_blanks(repo)
+        if blanks is None:
+            return None, "", "os"
+        extra = blanks
+    return _run_cmd(_git_argv(repo, args, extra), timeout)
 
 
 def _git(repo: Optional[Path], args: List[str], timeout: int = GIT_TIMEOUT) -> str:
@@ -255,7 +309,7 @@ def discover_repos(roots: List[str]) -> List[Path]:
             if depth > MAX_DEPTH:
                 dirnames[:] = []
                 continue
-            dirnames[:] = [d for d in dirnames if d not in SKIP_DIR_NAMES]
+            dirnames[:] = [d for d in dirnames if _walk_into(Path(dirpath), d)]
             if (Path(dirpath) / ".git").exists():
                 repo = Path(dirpath)
                 key = str(repo)
@@ -618,12 +672,13 @@ def _emails_for_repo(
     return list(configured)
 
 
-def _file_probe(settings: Dict[str, Any], repos: List[Path], since_ts: float) -> g.Probe:
+def _file_probe(settings: Dict[str, Any], repos: List[Path], state: g.ScanState, midnight: float) -> g.Probe:
     if not settings.get("sources", {}).get("files", True):
         return g.ProbeOff()
     exclude = settings.get("excludeRepos") or []
     parts: List[g.ProbeOk | g.ProbeFailed] = []
     for repo in _active_repos(repos, exclude):
+        since_ts = g.repo_file_since(state, repo_label(repo), midnight)
         code, stdout, failure = _git_run(repo, ["ls-files", "-oc", "--exclude-standard", "-z"], timeout=20)
         if g.process_failed(code, failure):
             parts.append(g.ProbeFailed(events=(), paths=(repo_label(repo),)))
@@ -641,6 +696,7 @@ def _file_probe(settings: Dict[str, Any], repos: List[Path], since_ts: float) ->
         if str(root) in repo_keys:
             continue
         failures: List[str] = []
+        since_ts = g.repo_file_since(state, repo_label(root), midnight)
         walked = file_events_dir(root, since_ts, failures=failures)
         if failures:
             parts.append(g.ProbeFailed(
@@ -855,10 +911,9 @@ def scan() -> Dict[str, Any]:
     now = time.time()
     today = date.today()
     midnight = datetime.combine(today, datetime.min.time()).timestamp()
-    file_since = g.file_since_ts(state.file_cursor, midnight)
     repos = discover_repos(settings.get("roots") or [])
     moves = _reflog_marks(settings, repos)
-    files = _file_probe(settings, repos, file_since)
+    files = _file_probe(settings, repos, state, midnight)
     git = _git_probe(settings, repos, today)
     if settings.get("sources", {}).get("agents"):
         rows, counts, count_day = agent_events(raw_state)
