@@ -328,6 +328,23 @@ class FixtureTests(unittest.TestCase):
         self.assertNotIn("/Users/", text)
 
 
+class YearScrollTests(unittest.TestCase):
+    def test_year_scroll_retries_until_the_grid_has_a_width(self):
+        panel = (ROOT / "Panel.qml").read_text(encoding="utf-8")
+        body = panel.split("function scrollToToday()", 1)[1].split("onContentWidthChanged", 1)[0]
+        self.assertIn("width < 1", body)
+        self.assertNotIn("pendingToday", panel)
+        self.assertNotIn("yearPlaced", panel)
+        self.assertIn("onWidthChanged: Qt.callLater(scrollToToday)", panel)
+        self.assertIn("onContentWidthChanged: Qt.callLater(scrollToToday)", panel)
+        self.assertIn("if (moving) holdToday = false", panel)
+        opened = panel.split("onOpenedChanged:", 1)[1].split("onViewedWeekChanged:", 1)[0]
+        self.assertIn("root.revealYear()", opened)
+        switched = panel.split("onPanelViewChanged:", 1)[1].split("readonly property var activityReport", 1)[0]
+        self.assertIn("root.revealYear()", switched)
+        self.assertIn("root.selectedDate = root.todayIso", panel.split("function revealYear()", 1)[1].split("function localTodayIso", 1)[0])
+
+
 class ListingTests(unittest.TestCase):
     def test_manifest_description_matches_the_readme(self):
         manifest = json.loads((ROOT / "manifest.json").read_text(encoding="utf-8"))
