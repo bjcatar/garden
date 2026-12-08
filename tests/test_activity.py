@@ -101,7 +101,7 @@ AGENT_NOTE = """\
 
 2026-10-19 to 2026-10-25
 
-1 day active · 0.5h on this machine
+No observed time on this machine this week
 
 Project windows overlap. They are not added into hours on this machine.
 
@@ -110,7 +110,7 @@ Project windows overlap. They are not added into hours on this machine.
 Mon 2026-10-19.
 Tue 2026-10-20.
 Wed 2026-10-21.
-Thu 2026-10-22. 0.5h
+Thu 2026-10-22.
 Fri 2026-10-23.
 Sat 2026-10-24.
 Sun 2026-10-25.
@@ -180,7 +180,7 @@ AGENT_RESUME = """\
 
 2026-10-19 to 2026-10-25
 
-1 day active · 0.5h on this machine
+No observed time on this machine this week
 """
 
 EMPTY_RESUME = """\
@@ -329,13 +329,22 @@ class ActivitySummaryTests(unittest.TestCase):
     def test_agent_time_counts_without_a_project(self):
         events = [{"type": "agent", "day": "2026-10-22", "slot": 8, "agent": "cursor"}]
         out = g.summarize_activity(events, TODAY)
-        self.assertEqual(out["week"]["machineSlots"], 1)
-        self.assertEqual(out["week"]["daysActive"], 1)
+        self.assertFalse(g.DEFAULT_SETTINGS["sources"]["agents"])
+        self.assertEqual(out["week"]["machineSlots"], 0)
+        self.assertEqual(out["week"]["daysActive"], 0)
+        self.assertEqual(out["week"]["days"][3]["observedSlots"], 0)
         self.assertEqual(out["projects"], [])
         self.assertEqual(out["week"]["projects"], [])
-        self.assertEqual(out["week"]["headline"], "1 day active · 0.5h on this machine")
-        self.assertEqual([day["caption"] for day in out["week"]["days"]], ["", "", "", "0.5", "", "", ""])
+        self.assertEqual(out["week"]["headline"], "No observed time on this machine this week")
+        self.assertEqual([day["caption"] for day in out["week"]["days"]], ["", "", "", "", "", "", ""])
         self.assertEqual(out["week"]["spans"][0]["line"], "Thu 04:00-04:30 · agent")
+        covered = g.cover_days(events, g.parse_scan_state(None), date(2026, 10, 22), date(2026, 10, 22))
+        row = covered["2026-10-22"]
+        self.assertEqual(row.observed_slots, 0)
+        self.assertEqual(row.observed_slot_indexes, ())
+        self.assertEqual(row.slot_indexes, ())
+        self.assertEqual(row.paint, "dim")
+        self.assertNotIn("half-hour", row.headline)
         note = out["week"]["markdown"]
         self.assertEqual(note, AGENT_NOTE)
         self.assertNotIn("## Projects", note)
@@ -348,6 +357,21 @@ class ActivitySummaryTests(unittest.TestCase):
         self.assertEqual(out["week"]["resume"], AGENT_RESUME)
         self.assertNotIn("## Projects", out["week"]["resume"])
         self.assertNotIn("## Note", out["week"]["resume"])
+
+    def test_an_agent_slot_does_not_join_a_file_slot(self):
+        events = [
+            file("2026-10-24", 10, "garden"),
+            {"type": "agent", "day": "2026-10-24", "slot": 12, "agent": "cursor"},
+        ]
+        week = g.summarize_activity(events, TODAY)["week"]
+        self.assertEqual(week["machineSlots"], 1)
+        self.assertEqual(week["days"][5]["observedSlots"], 1)
+        row = g.cover_days(events, g.parse_scan_state(None), TODAY, TODAY)[TODAY.isoformat()]
+        self.assertEqual(row.observed_slots, 1)
+        self.assertEqual(row.observed_slot_indexes, (10,))
+        self.assertEqual(row.slot_indexes, (10,))
+        self.assertEqual(row.paint, "lit")
+        self.assertEqual(row.headline, "1 half-hour sampled on this machine today")
 
     def test_week_is_monday_through_sunday_and_tomorrow_is_future(self):
         events = [
