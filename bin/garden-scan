@@ -114,6 +114,39 @@ def _open_nofollow(path: Path, flags: int, mode: int = 0) -> int:
     return os.open(path, flags | os.O_NOFOLLOW, mode)
 
 
+_METADATA_CAP = 4096
+
+
+def _read_bounded_regular(path: Path, limit: int = _METADATA_CAP) -> Optional[str]:
+    """Text of one small regular file. A symlink, FIFO, device, directory, or larger file is None."""
+    try:
+        info = path.lstat()
+    except OSError:
+        return None
+    if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
+        return None
+    try:
+        fd = _open_nofollow(path, os.O_RDONLY | os.O_NONBLOCK)
+    except OSError:
+        return None
+    try:
+        try:
+            current = os.fstat(fd)
+        except OSError:
+            return None
+        if not stat.S_ISREG(current.st_mode) or current.st_size > limit:
+            return None
+        try:
+            blob = os.read(fd, limit + 1)
+        except OSError:
+            return None
+    finally:
+        os.close(fd)
+    if len(blob) > limit:
+        return None
+    return blob.decode("utf-8", errors="replace")
+
+
 def _private_dir(path: Path) -> None:
     """Own the state directory at 0700. A symlink is refused, not followed."""
     path = Path(path)
@@ -306,12 +339,8 @@ def _git_config(repo: Optional[Path], key: str) -> str:
 
 
 def linked_gitdir(repo: Path) -> Optional[Path]:
-    pointer = repo / ".git"
-    try:
-        if not pointer.is_file():
-            return None
-        text = pointer.read_text(encoding="utf-8", errors="replace")
-    except OSError:
+    text = _read_bounded_regular(repo / ".git")
+    if not text:
         return None
     lines = text.strip().splitlines()
     if not lines or not lines[0].startswith("gitdir:"):
@@ -332,10 +361,10 @@ def main_checkout(repo: Path) -> Path:
     gitdir = linked_gitdir(repo)
     if gitdir is None:
         return repo
-    try:
-        raw = (gitdir / "commondir").read_text(encoding="utf-8", errors="replace").strip()
-    except OSError:
+    raw = _read_bounded_regular(gitdir / "commondir")
+    if not raw:
         return repo
+    raw = raw.strip()
     if not raw:
         return repo
     common = Path(raw)

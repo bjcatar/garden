@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import importlib.machinery
 import importlib.util
+import os
+import signal
 import sys
 import tempfile
 import unittest
@@ -92,3 +94,60 @@ class LinkedWorktreeTests(unittest.TestCase):
         self.assertEqual(feature[0]["repo"], main_label)
         self.assertNotIn(str(sibling), names)
         self.assertNotIn(str(nested), names)
+
+
+class _MetadataBlocked(Exception):
+    pass
+
+
+def _within_a_second(fn):
+    def _alarm(_signum, _frame):
+        raise _MetadataBlocked("metadata read blocked")
+
+    signal.signal(signal.SIGALRM, _alarm)
+    signal.alarm(1)
+    try:
+        return fn()
+    finally:
+        signal.alarm(0)
+
+
+class WorktreeMetadataTests(unittest.TestCase):
+    def test_a_symlinked_git_file_is_not_a_linked_worktree(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            pointer = root / "pointer"
+            pointer.write_text("gitdir: /tmp/not-a-repo\n", encoding="utf-8")
+            repo = root / "garden-wt"
+            repo.mkdir()
+            (repo / ".git").symlink_to(pointer)
+            self.assertIsNone(_within_a_second(lambda: scan.linked_gitdir(repo)))
+            self.assertEqual(_within_a_second(lambda: scan.main_checkout(repo)), repo)
+
+    def test_a_fifo_gitdir_does_not_block_the_scan(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            repo = root / "garden-wt"
+            repo.mkdir()
+            os.mkfifo(repo / ".git")
+            self.assertIsNone(_within_a_second(lambda: scan.linked_gitdir(repo)))
+            self.assertEqual(_within_a_second(lambda: scan.main_checkout(repo)), repo)
+            gitdir = root / "gitdir"
+            gitdir.mkdir()
+            os.mkfifo(gitdir / "commondir")
+            pointed = root / "pointed"
+            pointed.mkdir()
+            (pointed / ".git").write_text(f"gitdir: {gitdir}\n", encoding="utf-8")
+            self.assertEqual(_within_a_second(lambda: scan.main_checkout(pointed)), pointed)
+
+    def test_an_oversized_commondir_is_not_a_linked_worktree(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            gitdir = root / "gitdir"
+            gitdir.mkdir()
+            (gitdir / "commondir").write_bytes(b"../..\n" + b"x" * (scan._METADATA_CAP + 1))
+            repo = root / "garden-wt"
+            repo.mkdir()
+            (repo / ".git").write_text(f"gitdir: {gitdir}\n", encoding="utf-8")
+            self.assertEqual(_within_a_second(lambda: scan.main_checkout(repo)), repo)
+            self.assertEqual(scan.repo_label(repo), g.display_path(repo, Path.home()))
