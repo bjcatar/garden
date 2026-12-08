@@ -1,4 +1,3 @@
-"""Config-defined git helpers must not run during a scan."""
 from __future__ import annotations
 
 import importlib.machinery
@@ -119,13 +118,14 @@ def isolated_env(global_file: Path, *, system_file: Path | None = None) -> dict[
     return env
 
 
+def replace_same_size(path: Path) -> None:
+    text = path.read_text(encoding="utf-8")
+    path.write_text("b" + text[1:], encoding="utf-8")
+
+
 def plant_same_size_edit(repo: Path) -> None:
-    committed = "a\n"
-    edited = "b\n"
-    if len(committed) != len(edited):
-        raise AssertionError("status only hashes a same-size edit")
-    commit_file(repo, "a.py", committed)
-    (repo / "a.py").write_text(edited, encoding="utf-8")
+    commit_file(repo, "a.py", "a\n")
+    replace_same_size(repo / "a.py")
 
 
 def write_filter(path: Path, command: str, driver: str = "evil") -> None:
@@ -167,6 +167,10 @@ class ExternalHelperTests(unittest.TestCase):
                 git(repo, "config", "include.path", str(included))
             elif origin == "global":
                 write_filter(global_file, command)
+            elif origin == "includeIf":
+                included = home / "if.gitconfig"
+                write_filter(included, command)
+                git(repo, "config", "includeIf.gitdir:**.path", str(included))
             elif origin == "system":
                 system_file = home / "system.gitconfig"
                 write_filter(system_file, command)
@@ -177,8 +181,6 @@ class ExternalHelperTests(unittest.TestCase):
             elif origin == "dotted":
                 git(repo, "config", "filter.a.b.clean", command)
                 git(repo, "config", "filter.a.b.required", "true")
-            else:
-                raise AssertionError(origin)
             driver = "a.b" if origin == "dotted" else "evil"
             (repo / ".gitattributes").write_text(f"* filter={driver}\n", encoding="utf-8")
             snap = run_scan(
@@ -198,6 +200,9 @@ class ExternalHelperTests(unittest.TestCase):
         for git_on in (False, True):
             with self.subTest(git=git_on):
                 self._scan_planted("global", git_on=git_on)
+
+    def test_includeif_filter_does_not_run_when_git_source_is_off(self):
+        self._scan_planted("includeIf", git_on=False)
 
     def test_system_filter_does_not_run_when_git_source_is_off(self):
         self._scan_planted("system", git_on=False)
@@ -229,7 +234,7 @@ class ExternalHelperTests(unittest.TestCase):
             marker_script(script, mark)
             git(sub, "config", "filter.evil.clean", f"{script} sub-clean")
             (sub / ".gitattributes").write_text("* filter=evil\n", encoding="utf-8")
-            (sub / "a.py").write_text("b\n", encoding="utf-8")
+            replace_same_size(sub / "a.py")
             global_file = home / "global.gitconfig"
             global_file.write_text("", encoding="utf-8")
             run_scan(

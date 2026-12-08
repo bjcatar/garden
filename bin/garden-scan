@@ -48,8 +48,9 @@ _REPO_DIR_NAMES = {"build", "dist", "target", "vendor", "coverage"}
 _GIT_OVERRIDES = (
     "core.fsmonitor=",
     "core.hooksPath=/dev/null",
+    "log.showSignature=false",
 )
-_FILTER_COMMAND_KEY = re.compile(r"^filter\.[^.]+\.(clean|smudge|process)$", re.IGNORECASE)
+_FILTER_COMMAND_KEY = re.compile(r"^filter\..+\.(clean|smudge|process)$", re.IGNORECASE)
 _filter_blanks: Dict[str, Tuple[str, ...]] = {}
 
 
@@ -248,7 +249,7 @@ def _disabled_filter_commands(repo: Path) -> Tuple[Optional[str], Tuple[str, ...
     if cached is not None:
         return None, cached
     code, stdout, failure = _run_cmd(
-        _git_argv(repo, ["config", "--local", "--get-regexp", r"^filter\."]),
+        _git_argv(repo, ["config", "--get-regexp", r"^filter\."]),
         4,
     )
     if failure is not None:
@@ -259,8 +260,10 @@ def _disabled_filter_commands(repo: Path) -> Tuple[Optional[str], Tuple[str, ...
     if code == 0:
         for line in stdout.splitlines():
             name = line.split(" ", 1)[0]
-            if _FILTER_COMMAND_KEY.match(name):
-                blanks.append(name + "=")
+            if not _FILTER_COMMAND_KEY.match(name):
+                continue
+            blanks.append(name + "=")
+            blanks.append(name.rpartition(".")[0] + ".required=false")
     found = tuple(dict.fromkeys(blanks))
     _filter_blanks[key] = found
     return None, found
@@ -782,7 +785,9 @@ def _worktree_status(repo: Path) -> Optional[Tuple[str, int]]:
         return None
     if branch == "HEAD":
         branch = "detached"
-    code, porcelain, failure = _git_run(repo, ["status", "--porcelain"], timeout=GIT_TIMEOUT)
+    code, porcelain, failure = _git_run(
+        repo, ["status", "--porcelain", "--ignore-submodules=all"], timeout=GIT_TIMEOUT,
+    )
     if g.process_failed(code, failure):
         return None
     dirty = sum(1 for line in porcelain.splitlines() if line.strip())
