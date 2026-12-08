@@ -62,19 +62,11 @@ Panel {
   property bool weekCopied: false
   property bool resumeCopied: false
   property string selectedProject: ""
-  property bool yearPlaced: false
   property bool popoutSwitchClosing: false
 
   onPanelViewChanged: {
     weekCopied = false
-    if (panelView !== "year" || yearPlaced) return
-    yearPlaced = true
-    if (yearFlick) {
-      yearFlick.pendingToday = true
-      Qt.callLater(function() {
-        if (yearFlick) yearFlick.scrollToToday()
-      })
-    }
+    if (panelView === "year") root.revealYear()
   }
 
   readonly property var activityReport: {
@@ -182,18 +174,13 @@ Panel {
     if (opened) {
       weekCopied = false
       resumeCopied = false
-      yearPlaced = true
       settingsOpen = false
       panelView = "year"
       viewedWeek = ""
       selectedProject = ""
       pinToday = true
       selectedDate = todayIso
-      if (yearFlick) yearFlick.pendingToday = true
-      Qt.callLater(function() {
-        if (!root.opened) return
-        if (yearFlick) yearFlick.scrollToToday()
-      })
+      root.revealYear()
     } else {
       weekCopied = false
       resumeCopied = false
@@ -219,7 +206,18 @@ Panel {
       mutePicker = false
       rootToken = ""
       if (rootField) rootField.focus = false
+      if (root.panelView === "year") root.revealYear()
     }
+  }
+
+  function revealYear() {
+    if (!root.opened || root.panelView !== "year" || root.settingsOpen) return
+    root.selectedDate = root.todayIso
+    if (!yearFlick) return
+    yearFlick.holdToday = true
+    Qt.callLater(function() {
+      if (yearFlick) yearFlick.scrollToToday()
+    })
   }
 
   function localTodayIso() {
@@ -1291,12 +1289,17 @@ Panel {
                 contentHeight: height
                 flickableDirection: Flickable.HorizontalFlick
                 boundsBehavior: Flickable.StopAtBounds
-                property bool pendingToday: true
+                // Stay on today until a drag or flick. A zero width is not a placement.
+                property bool holdToday: false
                 function scrollToToday() {
+                  if (!holdToday || width < 1) return
                   contentX = Math.max(0, contentWidth - width)
-                  pendingToday = false
                 }
-                onContentWidthChanged: if (pendingToday) Qt.callLater(scrollToToday)
+                onContentWidthChanged: Qt.callLater(scrollToToday)
+                onWidthChanged: Qt.callLater(scrollToToday)
+                onMovingChanged: if (moving) holdToday = false
+                onDraggingChanged: if (dragging) holdToday = false
+                onFlickingChanged: if (flicking) holdToday = false
 
                 Column {
                   spacing: 0

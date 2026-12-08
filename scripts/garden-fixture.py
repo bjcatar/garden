@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import random
 import sys
 import tempfile
 import time
@@ -14,6 +15,8 @@ sys.path.insert(0, str(ROOT / "bin"))
 import garden_lib as g  # noqa: E402
 
 PROJECTS = ("garden", "dotfiles", "notes")
+FIXTURE_SEED = 501
+YEAR_DAYS = 364
 SHELL_QML = """import QtQuick
 import Quickshell
 import qs.Ui
@@ -51,49 +54,89 @@ def _write_private(path: Path, text: str) -> None:
         os.close(fd)
 
 
+def _sunday(day: date) -> date:
+    return day - timedelta(days=(day.weekday() + 1) % 7)
+
+
+def _file_event(day: date, slot: int, index: int) -> dict:
+    return {
+        "type": "file",
+        "day": day.isoformat(),
+        "slot": slot,
+        "repo": PROJECTS[(day.toordinal() + index) % len(PROJECTS)],
+        "path": "src.py" if index % 2 == 0 else "notes.md",
+    }
+
+
+def _day_roll(day: date) -> random.Random:
+    return random.Random((FIXTURE_SEED << 16) ^ day.toordinal())
+
+
+def _slots_for(day: date, today: date) -> list[int]:
+    """Half-hours for one day. Today is a short afternoon run. Other days follow a weekday rhythm."""
+    if day == today:
+        return [28, 29, 30, 32]
+    if (day.toordinal() // 28) % 9 == 0 and day.weekday() < 2 and (day.toordinal() % 28) < 2:
+        return []
+    rng = _day_roll(day)
+    if day.weekday() >= 5:
+        if rng.random() > 0.22:
+            return []
+        return [20 + rng.randrange(4)]
+    roll = rng.random()
+    if roll < 0.08:
+        return []
+    if roll < 0.20:
+        start = 16 + rng.randrange(6)
+        count = 4 + rng.randrange(3)
+        return [slot for slot in range(start, start + count) if slot < 42]
+    count = 1 if roll < 0.62 else 2
+    start = 15 + rng.randrange(12)
+    return [start + offset for offset in range(count)]
+
+
 def fixture_events(today: date) -> list[dict]:
+    """Seeded file samples for the trailing year, plus one local commit."""
+    start = today - timedelta(days=YEAR_DAYS)
     events: list[dict] = []
-    day = today - timedelta(days=220)
+    covered: set[date] = set()
+    day = start
     while day <= today:
-        if day.weekday() < 5:
-            name = PROJECTS[day.toordinal() % len(PROJECTS)]
-            slot = 16 + (day.toordinal() % 6)
-            events.append({
-                "type": "file",
-                "day": day.isoformat(),
-                "slot": slot,
-                "repo": name,
-                "path": "src.py",
-            })
-            if day.toordinal() % 5 == 0 and slot + 1 < g.SLOTS_PER_DAY:
-                events.append({
-                    "type": "file",
-                    "day": day.isoformat(),
-                    "slot": slot + 1,
-                    "repo": name,
-                    "path": "notes.md",
-                })
+        slots = _slots_for(day, today)
+        for index, slot in enumerate(slots):
+            events.append(_file_event(day, slot, index))
+        if slots:
+            covered.add(day)
         day += timedelta(days=1)
+    week = _sunday(start)
+    while week <= today:
+        days = [week + timedelta(days=offset) for offset in range(7)]
+        visible = [item for item in days if start <= item <= today]
+        if visible and not any(item in covered for item in visible):
+            pick = next((item for item in visible if item.weekday() < 5 and item != today), visible[0])
+            events.append(_file_event(pick, 18, 0))
+            covered.add(pick)
+        week += timedelta(days=7)
     git_day = today
     while git_day.weekday() != 5:
         git_day -= timedelta(days=1)
-    events.append({
-        "type": "git",
-        "day": git_day.isoformat(),
-        "slot": 20,
-        "repo": "garden",
-        "hash": "fixturegit01",
-        "subject": "sync notes",
-    })
+    if git_day >= start and git_day not in covered:
+        events.append({
+            "type": "git",
+            "day": git_day.isoformat(),
+            "slot": 20,
+            "repo": "garden",
+            "hash": "fixturegit01",
+            "subject": "sync notes",
+        })
     return events
 
 
 def fixture_snapshot(today: date | None = None, now: float | None = None) -> dict:
     today = today or date.today()
     now = time_now() if now is None else now
-    start = today - timedelta(days=364)
-    covered_from = today - timedelta(days=200)
-    window_start = datetime.combine(covered_from, datetime.min.time()).timestamp()
+    start = today - timedelta(days=YEAR_DAYS)
+    window_start = datetime.combine(start, datetime.min.time()).timestamp()
     scanned_at = now - 180
     state = g.parse_scan_state({
         "firstSampleAt": window_start,

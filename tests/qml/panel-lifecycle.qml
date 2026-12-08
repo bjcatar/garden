@@ -248,6 +248,58 @@ ShellRoot {
         check(garden.keyHintLine().indexOf("c copy week") >= 0, "Week hints omitted copy")
         check(garden.previewMode === false, "Preview mode was on without GARDEN_PREVIEW")
 
+        function findYearFlick(rootNode) {
+          var seen = []
+          function walk(node, depth) {
+            if (!node || depth > 20) return null
+            for (var s = 0; s < seen.length; s++) if (seen[s] === node) return null
+            seen.push(node)
+            if (typeof node.scrollToToday === "function") return node
+            if (node.item) {
+              var loaded = walk(node.item, depth + 1)
+              if (loaded) return loaded
+            }
+            var groups = []
+            if (node.contentItem) groups.push(node.contentItem)
+            if (node.children) groups.push(node.children)
+            if (node.data) groups.push(node.data)
+            for (var g = 0; g < groups.length; g++) {
+              var list = groups[g]
+              if (!list) continue
+              if (list.length === undefined) {
+                var one = walk(list, depth + 1)
+                if (one) return one
+                continue
+              }
+              for (var i = 0; i < list.length; i++) {
+                var found = walk(list[i], depth + 1)
+                if (found) return found
+              }
+            }
+            return null
+          }
+          return walk(rootNode, 0)
+        }
+        garden.open()
+        var yearFlick = findYearFlick(garden)
+        check(yearFlick, "Year flickable was not in the tree")
+        yearFlick.width = 180
+        yearFlick.contentWidth = 900
+        garden.revealYear()
+        yearFlick.scrollToToday()
+        check(Math.abs(yearFlick.contentX - 720) < 2, "Today was not at the right edge: " + yearFlick.contentX)
+        yearFlick.holdToday = false
+        yearFlick.contentX = 12
+        yearFlick.scrollToToday()
+        check(Math.abs(yearFlick.contentX - 12) < 1, "Scroll fought the user")
+        garden.panelView = "week"
+        garden.panelView = "year"
+        check(yearFlick.holdToday === true, "Returning to Year did not re-arm today")
+        check(garden.selectedDate === garden.todayIso, "Selected day was not today")
+        yearFlick.scrollToToday()
+        check(Math.abs(yearFlick.contentX - 720) < 2, "Return to Year left today clipped: " + yearFlick.contentX)
+        garden.close()
+
         child.open = Qt.binding(function() { return garden.opened })
         otherWindow.open = Qt.binding(function() { return other.opened })
         check(!child.open, "KeyboardPanel stayed open after dismiss")
