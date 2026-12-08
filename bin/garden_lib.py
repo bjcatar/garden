@@ -551,14 +551,18 @@ def file_since_ts(last_sample: float, midnight: float) -> float:
     return float(midnight)
 
 
-def repo_file_since(state: ScanState, label: str, midnight: float) -> float:
-    """Since for one root. A failed root keeps the start of the missed window."""
+def _failed_under(label: str, failed: str) -> bool:
+    if failed == label:
+        return True
+    if not label:
+        return False
+    return failed.startswith(label.rstrip("/") + "/")
+
+
+def label_file_since(state: ScanState, label: str, midnight: float) -> float:
     since = file_since_ts(state.file_cursor, midnight)
-    prefix = label.rstrip("/") + "/"
     for name, start in state.file_retries:
-        if start >= since:
-            continue
-        if name == label or name.startswith(prefix):
+        if start < since and _failed_under(label, name):
             since = start
     return since
 
@@ -1827,6 +1831,25 @@ def parse_scan_state(raw: Mapping[str, Any] | None) -> ScanState:
     )
 
 
+def _file_retries_after(
+    retries: tuple[tuple[str, float], ...],
+    mark: str,
+    failed: Sequence[str],
+    since: float,
+) -> dict[str, float]:
+    current = dict(retries)
+    if mark == "off":
+        return {}
+    if mark != "ok":
+        return current
+    still_failed = set(failed)
+    kept = {label: start for label, start in current.items() if label in still_failed}
+    for label in failed:
+        if label not in kept:
+            kept[label] = since
+    return kept
+
+
 def plan_scan(
     state: ScanState,
     ledger_events: Sequence[Mapping[str, Any]],
@@ -1836,11 +1859,6 @@ def plan_scan(
     now: float,
     midnight: float,
 ) -> ScanPlan:
-    """Next ledger rows and state.
-
-    The file cursor moves when a file probe succeeds. A named failure keeps
-    that root's since until a later read of the root succeeds.
-    """
     since = file_since_ts(state.file_cursor, midnight)
     files_mark = _probe_mark(files)
     git_mark = _probe_mark(git)
@@ -1871,18 +1889,10 @@ def plan_scan(
     agent_counts = state.agent_counts
     file_failures = state.file_failures
     agent_count_day = state.agent_count_day
-    retries = dict(state.file_retries)
 
     if files_mark == "ok":
         files_ok_at = _forward(files_ok_at, now)
-        failed_now = _probe_paths(files)
-        file_failures = failed_now
-        for label in list(retries):
-            if label not in failed_now:
-                del retries[label]
-        for label in failed_now:
-            if label not in retries:
-                retries[label] = since
+        file_failures = _probe_paths(files)
         if now > since:
             file_windows = tuple(
                 FileWindow(start, end)
@@ -1893,7 +1903,7 @@ def plan_scan(
         file_failures = _probe_paths(files)
     elif files_mark == "off":
         file_failures = ()
-        retries = {}
+    retries = _file_retries_after(state.file_retries, files_mark, file_failures, since)
     if git_mark == "ok":
         git_ok_at = _forward(git_ok_at, now)
     if agents_mark == "ok" and isinstance(agents, ProbeOk):

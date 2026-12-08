@@ -242,37 +242,36 @@ def _git_argv(repo: Optional[Path], args: List[str], extra: Tuple[str, ...] = ()
     return cmd
 
 
-def _filter_command_blanks(repo: Path) -> Optional[Tuple[str, ...]]:
+def _disabled_filter_commands(repo: Path) -> Tuple[Optional[str], Tuple[str, ...]]:
     key = str(repo)
     cached = _filter_blanks.get(key)
     if cached is not None:
-        return cached
+        return None, cached
     code, stdout, failure = _run_cmd(
         _git_argv(repo, ["config", "--local", "--get-regexp", r"^filter\."]),
         4,
     )
-    if failure is not None or code is None:
-        return None
+    if failure is not None:
+        return failure, ()
+    if code is None or code not in (0, 1):
+        return "config", ()
     blanks: List[str] = []
     if code == 0:
         for line in stdout.splitlines():
             name = line.split(" ", 1)[0]
             if _FILTER_COMMAND_KEY.match(name):
                 blanks.append(name + "=")
-    elif code != 1:
-        return ()
     found = tuple(dict.fromkeys(blanks))
     _filter_blanks[key] = found
-    return found
+    return None, found
 
 
 def _git_run(repo: Optional[Path], args: List[str], timeout: int = GIT_TIMEOUT) -> Tuple[Optional[int], str, Optional[str]]:
     extra: Tuple[str, ...] = ()
     if repo is not None:
-        blanks = _filter_command_blanks(repo)
-        if blanks is None:
-            return None, "", "os"
-        extra = blanks
+        failure, extra = _disabled_filter_commands(repo)
+        if failure is not None:
+            return None, "", failure
     return _run_cmd(_git_argv(repo, args, extra), timeout)
 
 
@@ -678,7 +677,7 @@ def _file_probe(settings: Dict[str, Any], repos: List[Path], state: g.ScanState,
     exclude = settings.get("excludeRepos") or []
     parts: List[g.ProbeOk | g.ProbeFailed] = []
     for repo in _active_repos(repos, exclude):
-        since_ts = g.repo_file_since(state, repo_label(repo), midnight)
+        since_ts = g.label_file_since(state, repo_label(repo), midnight)
         code, stdout, failure = _git_run(repo, ["ls-files", "-oc", "--exclude-standard", "-z"], timeout=20)
         if g.process_failed(code, failure):
             parts.append(g.ProbeFailed(events=(), paths=(repo_label(repo),)))
@@ -696,7 +695,7 @@ def _file_probe(settings: Dict[str, Any], repos: List[Path], state: g.ScanState,
         if str(root) in repo_keys:
             continue
         failures: List[str] = []
-        since_ts = g.repo_file_since(state, repo_label(root), midnight)
+        since_ts = g.label_file_since(state, repo_label(root), midnight)
         walked = file_events_dir(root, since_ts, failures=failures)
         if failures:
             parts.append(g.ProbeFailed(

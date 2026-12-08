@@ -15,7 +15,6 @@ Panel {
   property var anchorItem: null
   property var hostWidget: null
   readonly property var barIdentity: hostWidget || root
-  // Commons.Color is undefined when the theme singleton is shadowed or not loaded.
   readonly property color contentForeground: {
     var value = (bar && bar.foreground !== undefined) ? bar.foreground : Commons.Color.foreground
     return (value === undefined || value === null) ? "#cacccc" : value
