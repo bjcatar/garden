@@ -298,6 +298,7 @@ ShellRoot {
         check(garden.selectedDate === garden.todayIso, "Selected day was not today")
         yearFlick.scrollToToday()
         check(Math.abs(yearFlick.contentX - 720) < 2, "Return to Year left today clipped: " + yearFlick.contentX)
+        garden.close()
 
         child.open = Qt.binding(function() { return garden.opened })
         otherWindow.open = Qt.binding(function() { return other.opened })
