@@ -135,6 +135,7 @@ holding popup surfaces closed. It checks open, toggle, key-catcher and outside-c
 close routes, and dismissal when the bar hook throws. Hover-suppress and
 `requestPopout` stubs are installed only when that `PluginBarApi` declares the
 hook. It does not simulate physical keyboard or pointer input.
+Untrusted paths in `bin/garden-scan` must be read through `_read_bounded_regular`. `tests/test_bounded_reads.py` enforces that.
 
 ## Maintainers
 
