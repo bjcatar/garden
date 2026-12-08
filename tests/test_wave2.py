@@ -275,7 +275,10 @@ class WorktreeTests(unittest.TestCase):
             self.assertIsInstance(cmd, list)
             self.assertFalse(shell)
             self.assertEqual(cmd[0], "git")
-            self.assertEqual(cmd[1], "-C")
+            self.assertIn("core.fsmonitor=", cmd)
+            self.assertIn("core.hooksPath=/dev/null", cmd)
+            self.assertLess(cmd.index("core.fsmonitor="), cmd.index("-C"))
+            self.assertLess(cmd.index("core.hooksPath=/dev/null"), cmd.index("-C"))
             self.assertNotIn("fetch", cmd)
             self.assertNotIn("pull", cmd)
             if str(repo) in cmd:
@@ -518,8 +521,13 @@ class StatePermissionTests(unittest.TestCase):
             subprocess.run = real
         self.assertIsInstance(seen["cmd"], list)
         self.assertFalse(seen["shell"])
-        self.assertEqual(seen["cmd"][:3], ["git", "-C", "/tmp/my repo; rm -rf x"])
-        self.assertEqual(seen["cmd"][3:], ["status", "--porcelain"])
+        self.assertIn("core.fsmonitor=", seen["cmd"])
+        self.assertIn("core.hooksPath=/dev/null", seen["cmd"])
+        self.assertLess(seen["cmd"].index("core.fsmonitor="), seen["cmd"].index("-C"))
+        self.assertEqual(
+            seen["cmd"][seen["cmd"].index("-C"):],
+            ["-C", "/tmp/my repo; rm -rf x", "status", "--porcelain"],
+        )
 
 
 class CoverageHealthTests(unittest.TestCase):
@@ -529,6 +537,25 @@ class CoverageHealthTests(unittest.TestCase):
         self.assertIn("root.scanStatusLine()", year[:400])
         failure = panel.split('"Files failed in "', 1)[0].rsplit("visible:", 1)[-1]
         self.assertIn('root.panelView !== "year"', failure)
+
+    def test_resume_copy_follows_the_week_on_screen(self):
+        panel = (ROOT / "Panel.qml").read_text(encoding="utf-8")
+        resume = panel.split("function copyResume()", 1)[1].split("function weekDayColor", 1)[0]
+        self.assertIn("root.shownWeek", resume)
+        self.assertIn(".resume", resume)
+        self.assertNotIn("weekReport", resume)
+        week = panel.split("function copyWeek()", 1)[1].split("function copyResume()", 1)[0]
+        self.assertIn("root.shownWeek", week)
+        snapshot = panel.split("function applySnapshot(", 1)[1].split("function scanBin(", 1)[0]
+        self.assertIn("root.shownWeek.resume", snapshot)
+        self.assertNotIn("weekReport.resume", snapshot)
+        self.assertIn('root.copyWeek()', panel)
+
+    def test_qml_has_no_unqualified_theme_color(self):
+        import re
+        bare = re.compile(r"(?<![.\w$])Color\.(?:background|foreground|accent)\b")
+        for path in (ROOT / "Panel.qml", ROOT / "BarWidget.qml"):
+            self.assertIsNone(bare.search(path.read_text(encoding="utf-8")), path.name)
 
 
 if __name__ == "__main__":

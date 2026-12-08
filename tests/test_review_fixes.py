@@ -9,6 +9,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from datetime import date, datetime
 from pathlib import Path
@@ -93,43 +94,78 @@ class HeatmapMuteTests(unittest.TestCase):
         self.assertEqual(snap["activeDays"], 0)
 
 
+def use_state(state: Path) -> None:
+    scan.STATE_DIR = state
+    scan.SETTINGS_PATH = state / "settings.json"
+    scan.HEATMAP_PATH = state / "heatmap.json"
+    scan.STATE_PATH = state / "state.json"
+    scan.LEDGER_PATH = state / "ledger.jsonl"
+    scan.LOCK_PATH = state / "scan.lock"
+
+
 class FileProbeTests(unittest.TestCase):
     def test_one_repo_ls_files_failure_keeps_the_other_and_names_the_path(self):
         with tempfile.TemporaryDirectory() as raw:
             home = Path(raw)
-            good = init_repo(home / "good")
-            bad = init_repo(home / "bad")
+            root = home / "work"
+            good = init_repo(root / "good")
+            bad = init_repo(root / "bad")
             (good / "a.py").write_text("a\n", encoding="utf-8")
             (bad / "b.py").write_text("b\n", encoding="utf-8")
+            stamp = time.time() - 30
+            os.utime(good / "a.py", (stamp, stamp))
+            os.utime(bad / "b.py", (stamp, stamp))
+            state = home / "garden"
+            saved = {
+                name: getattr(scan, name)
+                for name in ("STATE_DIR", "SETTINGS_PATH", "HEATMAP_PATH", "STATE_PATH", "LEDGER_PATH", "LOCK_PATH")
+            }
+            saved_git = scan._git_run
+            saved_timer = scan.timer_enabled
+            saved_validate, saved_expand = g.validate_root, g.expand_root
+            use_state(state)
+            scan.save_settings({
+                "roots": [str(root)],
+                "authorEmails": ["me@x.com"],
+                "sources": {"files": True, "git": False, "agents": False},
+            })
             real = scan._git_run
 
-            def fake(repo, args, timeout=20):
-                if Path(repo) == bad and args and args[0] == "ls-files":
+            def wrapped(repo, args, timeout=20):
+                if wrapped.fail and Path(repo) == bad and args and args[0] == "ls-files":
                     return 1, "", None
                 return real(repo, args, timeout)
 
-            scan._git_run = fake
+            wrapped.fail = True
+            scan._git_run = wrapped
+            scan.timer_enabled = lambda: False
+            g.validate_root = lambda raw_root: True
+            g.expand_root = lambda raw_root, home_path: Path(raw_root)
             try:
-                probe = scan._file_probe(
-                    {"roots": [], "excludeRepos": [], "sources": {"files": True}},
-                    [good, bad],
-                    0,
+                scan.scan()
+                first = scan.LEDGER_PATH.read_text(encoding="utf-8")
+                stored = g.parse_scan_state(json.loads(scan.STATE_PATH.read_text(encoding="utf-8")))
+                self.assertIn("a.py", first)
+                self.assertNotIn("b.py", first)
+                self.assertGreater(stored.file_cursor, stamp)
+                self.assertEqual(stored.file_failures, (scan.repo_label(bad),))
+                self.assertIn(
+                    f"Files failed in {scan.repo_label(bad)}.",
+                    g.scan_status_text(stored, False),
                 )
+                kept = "".join(line for line in first.splitlines(True) if "a.py" not in line)
+                scan.LEDGER_PATH.write_text(kept, encoding="utf-8")
+                wrapped.fail = False
+                scan.scan()
+                second = scan.LEDGER_PATH.read_text(encoding="utf-8")
             finally:
-                scan._git_run = real
-        self.assertIsInstance(probe, g.ProbeOk)
-        self.assertEqual(probe.paths, (scan.repo_label(bad),))
-        paths = {event["path"] for event in probe.events}
-        self.assertIn("a.py", paths)
-        self.assertNotIn("b.py", paths)
-        now = datetime(2026, 10, 21, 9, 0).timestamp()
-        plan = g.plan_scan(
-            g.parse_scan_state(None), [], probe, g.ProbeOff(), g.ProbeOff(),
-            now, datetime(2026, 10, 21, 0, 0).timestamp(),
-        )
-        self.assertEqual(plan.state.file_cursor, now)
-        self.assertEqual(plan.state.file_failures, (scan.repo_label(bad),))
-        self.assertIn(f"Files failed in {scan.repo_label(bad)}.", g.scan_status_text(plan.state, False))
+                scan._git_run = saved_git
+                scan.timer_enabled = saved_timer
+                g.validate_root, g.expand_root = saved_validate, saved_expand
+                for name, value in saved.items():
+                    setattr(scan, name, value)
+        self.assertIn("b.py", second)
+        self.assertNotIn("a.py", second)
 
     def test_every_failed_root_does_not_advance_the_cursor(self):
         now = datetime(2026, 10, 20, 15, 0).timestamp()
@@ -167,6 +203,7 @@ class FileProbeTests(unittest.TestCase):
                     probe = scan._file_probe(
                         {"roots": [str(root)], "sources": {"files": True}, "excludeRepos": []},
                         [],
+                        g.parse_scan_state(None),
                         0,
                     )
                 finally:
@@ -499,6 +536,184 @@ if (live.date !== "2026-11-28") throw new Error(live.date);
         panel = (ROOT / "Panel.qml").read_text(encoding="utf-8")
         self.assertIn('text: "Files failed in "', panel)
         self.assertIn('colorForSlots(0, "blank")', panel)
+
+
+class DiscoverAndCodeFileTests(unittest.TestCase):
+    def test_a_repo_named_build_is_found_and_node_modules_is_not_walked(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            build = init_repo(root / "build")
+            (build / "main.py").write_text("x\n", encoding="utf-8")
+            nested = build / "node_modules" / "pkg"
+            init_repo(nested)
+            (nested / "index.js").write_text("y\n", encoding="utf-8")
+            (build / ".venv" / "lib").mkdir(parents=True)
+            (build / ".venv" / "lib" / "sitecustomize.py").write_text("z\n", encoding="utf-8")
+            for name in ("dist", "target", "vendor", "coverage"):
+                repo = init_repo(root / name)
+                (repo / "main.py").write_text("x\n", encoding="utf-8")
+            plain = root / "side" / "dist"
+            plain.mkdir(parents=True)
+            init_repo(plain / "inner")
+            (plain / "inner" / "a.py").write_text("q\n", encoding="utf-8")
+            init_repo(root / "side" / "node_modules" / "pkg")
+            init_repo(root / "side" / ".venv")
+            saved_validate, saved_expand = g.validate_root, g.expand_root
+            g.validate_root = lambda raw_root: True
+            g.expand_root = lambda raw_root, home: Path(raw_root)
+            try:
+                found = scan.discover_repos([str(root)])
+                events = scan.file_events(build, 0)
+            finally:
+                g.validate_root, g.expand_root = saved_validate, saved_expand
+        names = sorted(path.name for path in found)
+        self.assertEqual(names, ["build", "coverage", "dist", "target", "vendor"])
+        self.assertFalse(any("node_modules" in path.parts or ".venv" in path.parts for path in found))
+        self.assertNotIn("inner", names)
+        paths = {event["path"] for event in events}
+        self.assertIn("main.py", paths)
+        self.assertFalse(any(path.startswith("node_modules/") or path.startswith(".venv/") for path in paths))
+
+    def test_notebooks_and_named_build_files_count(self):
+        with tempfile.TemporaryDirectory() as raw:
+            repo = init_repo(Path(raw) / "work")
+            names = (
+                "notes.ipynb",
+                "Makefile",
+                "GNUmakefile",
+                "Dockerfile",
+                "Containerfile",
+                "Justfile",
+                ".gitignore",
+                "LICENSE",
+            )
+            for name in names:
+                (repo / name).write_text("x\n", encoding="utf-8")
+            (repo / "sub").mkdir()
+            (repo / "sub" / "Makefile").write_text("y\n", encoding="utf-8")
+            events = scan.file_events(repo, 0)
+        paths = {event["path"] for event in events}
+        for name in ("notes.ipynb", "Makefile", "GNUmakefile", "Dockerfile", "Containerfile", "Justfile", "sub/Makefile"):
+            self.assertIn(name, paths)
+        self.assertNotIn(".gitignore", paths)
+        self.assertNotIn("LICENSE", paths)
+
+
+class SlotFileCountTests(unittest.TestCase):
+    def test_a_repeated_path_counts_once_in_the_half_hour(self):
+        event = {"type": "file", "day": "2026-10-20", "slot": 10, "repo": "garden", "path": "a.py"}
+        other = {"type": "file", "day": "2026-10-20", "slot": 10, "repo": "garden", "path": "b.py"}
+        day = date(2026, 10, 20)
+        row = g.cover_days([event, dict(event), other], g.parse_scan_state(None), day, day)[day.isoformat()]
+        self.assertEqual(row.by_slot["10"]["file"], 2)
+        self.assertEqual(row.files, 2)
+
+    def test_a_second_scan_does_not_append_the_same_file_key(self):
+        with tempfile.TemporaryDirectory() as raw:
+            home = Path(raw)
+            root = home / "work"
+            repo = init_repo(root / "garden")
+            (repo / "a.py").write_text("a\n", encoding="utf-8")
+            state = home / "garden"
+            saved = {
+                name: getattr(scan, name)
+                for name in ("STATE_DIR", "SETTINGS_PATH", "HEATMAP_PATH", "STATE_PATH", "LEDGER_PATH", "LOCK_PATH")
+            }
+            saved_timer = scan.timer_enabled
+            saved_validate, saved_expand = g.validate_root, g.expand_root
+            use_state(state)
+            scan.save_settings({
+                "roots": [str(root)],
+                "authorEmails": ["me@x.com"],
+                "sources": {"files": True, "git": False, "agents": False},
+            })
+            scan.timer_enabled = lambda: False
+            g.validate_root = lambda raw_root: True
+            g.expand_root = lambda raw_root, home_path: Path(raw_root)
+            try:
+                scan.scan()
+                first = scan.LEDGER_PATH.read_text(encoding="utf-8")
+                scan.scan()
+                second = scan.LEDGER_PATH.read_text(encoding="utf-8")
+            finally:
+                scan.timer_enabled = saved_timer
+                g.validate_root, g.expand_root = saved_validate, saved_expand
+                for name, value in saved.items():
+                    setattr(scan, name, value)
+        self.assertIn('"path":"a.py"', first)
+        self.assertEqual(second, first)
+
+
+class GitOverrideTests(unittest.TestCase):
+    def test_scan_overrides_repo_git_config_when_git_source_is_off(self):
+        with tempfile.TemporaryDirectory() as raw:
+            home = Path(raw)
+            root = home / "work"
+            repo = init_repo(root / "garden")
+            (repo / "a.py").write_text("a\n", encoding="utf-8")
+            git(repo, "add", "a.py")
+            git(repo, "commit", "-m", "start")
+            mark = home / "mark"
+            script = home / "ran.sh"
+            script.write_text(
+                "#!/bin/sh\n"
+                f'echo "$1" >> "{mark}"\n'
+                "cat >/dev/null 2>&1 || true\n"
+                "exit 0\n",
+                encoding="utf-8",
+            )
+            script.chmod(0o755)
+            git(repo, "config", "core.fsmonitor", f"{script} fsmonitor")
+            git(repo, "config", "filter.evil.clean", f"{script} filter-clean")
+            git(repo, "config", "filter.evil.smudge", f"{script} filter-smudge")
+            git(repo, "config", "filter.evil.process", f"{script} filter-process")
+            (repo / ".gitattributes").write_text("* filter=evil\n", encoding="utf-8")
+            hook = repo / ".git" / "hooks" / "post-index-change"
+            hook.write_text(f'#!/bin/sh\necho hook >> "{mark}"\nexit 0\n', encoding="utf-8")
+            hook.chmod(0o755)
+            state = home / "garden"
+            saved = {
+                name: getattr(scan, name)
+                for name in ("STATE_DIR", "SETTINGS_PATH", "HEATMAP_PATH", "STATE_PATH", "LEDGER_PATH", "LOCK_PATH")
+            }
+            saved_timer = scan.timer_enabled
+            saved_validate, saved_expand = g.validate_root, g.expand_root
+            use_state(state)
+            scan.save_settings({
+                "roots": [str(root)],
+                "authorEmails": ["me@x.com"],
+                "sources": {"files": False, "git": False, "agents": False},
+            })
+            scan.timer_enabled = lambda: False
+            g.validate_root = lambda raw_root: True
+            g.expand_root = lambda raw_root, home_path: Path(raw_root)
+            cmds = []
+            real_run = subprocess.run
+
+            def capture(cmd, **kwargs):
+                cmds.append(list(cmd))
+                return real_run(cmd, **kwargs)
+
+            subprocess.run = capture
+            try:
+                scan.scan()
+            finally:
+                subprocess.run = real_run
+                scan.timer_enabled = saved_timer
+                g.validate_root, g.expand_root = saved_validate, saved_expand
+                for name, value in saved.items():
+                    setattr(scan, name, value)
+            ran = mark.read_text(encoding="utf-8") if mark.exists() else ""
+            git_cmds = [cmd for cmd in cmds if cmd and cmd[0] == "git"]
+            status_cmds = [cmd for cmd in git_cmds if "status" in cmd]
+        self.assertEqual(ran, "")
+        self.assertTrue(status_cmds)
+        for cmd in git_cmds:
+            self.assertIn("core.fsmonitor=", cmd)
+            self.assertIn("core.hooksPath=/dev/null", cmd)
+            self.assertLess(cmd.index("core.fsmonitor="), cmd.index("-C"))
+            self.assertLess(cmd.index("core.hooksPath=/dev/null"), cmd.index("-C"))
+        self.assertTrue(any(part.endswith(".clean=") and part.startswith("filter.") for part in status_cmds[0]))
 
 
 if __name__ == "__main__":

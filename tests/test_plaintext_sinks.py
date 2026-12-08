@@ -34,6 +34,7 @@ _REPO_OR_PATH_BINDINGS = (
     "sheet.subject",
     "fileLabel",
     ".path",
+    "scanStatusLine",
 )
 _KINDS = (
     "TextEdit",
@@ -269,7 +270,7 @@ class PlainTextSinkTests(unittest.TestCase):
         panel = untrusted_items(ROOT / "Panel.qml")
         self.assertEqual(
             len(panel),
-            14,
+            16,
             "\n".join(f"{line}: {binding[:80]}" for line, _item, binding in panel),
         )
         missing = [
