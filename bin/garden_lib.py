@@ -37,6 +37,7 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     "authorEmails": [],
     "repoEmails": {},
     "sources": {"files": True, "git": True, "agents": False},
+    "agentCounterLens": False,
     "slotMinutes": SLOT_MINUTES,
 }
 
@@ -502,6 +503,7 @@ def settings_sheet(
         "hardSkipNote": HARD_SKIP_NOTE,
         "authorEmails": emails,
         "repoEmails": repo_email_rows,
+        "agentCounterLens": normalized.get("agentCounterLens") is True,
     }
 
 
@@ -534,7 +536,14 @@ def normalize_settings(raw: Optional[Dict[str, Any]]) -> Dict[str, Any]:
         for key in ("files", "git", "agents"):
             if key in raw["sources"]:
                 data["sources"][key] = bool(raw["sources"][key])
+    data["agentCounterLens"] = raw.get("agentCounterLens") is True
     data["slotMinutes"] = SLOT_MINUTES
+    return data
+
+
+def apply_agent_counter_lens(settings: Mapping[str, Any], enabled: bool) -> Dict[str, Any]:
+    data = _copy_settings(normalize_settings(settings))
+    data["agentCounterLens"] = enabled is True
     return data
 
 
@@ -1693,10 +1702,11 @@ class DayCoverage:
     paint: Literal["dim", "pale", "lit", "blank"]
     label: str
     headline: str
+    agent_slots: tuple[int, ...] = ()
 
-    def as_heatmap_day(self) -> dict[str, Any]:
+    def as_heatmap_day(self, *, agent_lens: bool = False) -> dict[str, Any]:
         """heatmap.json day. Omits intervals and read_at."""
-        return {
+        payload = {
             "slots": self.slots,
             "commits": self.commits,
             "files": self.files,
@@ -1710,7 +1720,11 @@ class DayCoverage:
             "paint": self.paint,
             "label": self.label,
             "headline": self.headline,
+            "hover": day_hover(self, agent_lens=agent_lens),
         }
+        if agent_lens and self.agent_slots:
+            payload["agentSlots"] = list(self.agent_slots)
+        return payload
 
 
 def process_failed(returncode: int | None, failure: str | None) -> bool:
@@ -1959,6 +1973,7 @@ def _empty_tally() -> Dict[str, Any]:
         "commits": 0,
         "files": set(),
         "agents": 0,
+        "agent_slots": set(),
         "repos": set(),
         "by_slot": {},
     }
@@ -1978,6 +1993,7 @@ def _tally_events(events: Sequence[Mapping[str, Any]]) -> Dict[str, Dict[str, An
             kind = event.get("type")
             if kind == "agent":
                 bucket["agents"] += 1
+                bucket["agent_slots"].add(slot)
             else:
                 bucket["slots"].add(slot)
                 info = bucket["by_slot"].setdefault(slot, {"git": 0, "file": set(), "repos": set()})
@@ -2156,6 +2172,7 @@ def cover_days(
             paint=_paint(coverage, observed),
             label=label,
             headline=_day_headline(coverage, observed) if day == end else "",
+            agent_slots=tuple(sorted(bucket["agent_slots"])),
         )
         day += timedelta(days=1)
     return covered
@@ -2168,6 +2185,43 @@ def _files_failed_sentence(paths: Sequence[str]) -> str:
     if len(names) == 1:
         return f"Files failed in {names[0]}."
     return "Files failed in " + ", ".join(names) + "."
+
+
+def day_hover(day: DayCoverage, *, agent_lens: bool = False) -> str:
+    if day.observed_slots > 0:
+        clocks = ", ".join(
+            f"{_clock(index)}-{_clock_end(index)}" for index in day.observed_slot_indexes
+        )
+        text = f"{_sampled_count_phrase(day.observed_slots)} · {clocks}"
+        if day.repos:
+            text += " · " + ", ".join(day.repos)
+    elif day.coverage == "git-history-only":
+        text = "git history only"
+        if day.repos:
+            text += " · " + ", ".join(day.repos)
+    else:
+        text = "no data/unknown"
+    if agent_lens and day.agent_slots:
+        text += " · agent counter moved"
+    return text
+
+
+def scan_header_warning(state: ScanState, timer_enabled: bool) -> str:
+    parts: List[str] = []
+    if not timer_enabled:
+        parts.append("Timer off.")
+    marks = (state.last_files, state.last_git, state.last_agents)
+    if state.last_attempt_at is not None and all(mark in _MARKS for mark in marks):
+        enabled = [(name, mark) for name, mark in zip(_SOURCE_ORDER, marks) if mark != "off"]
+        failed = [name for name, mark in enabled if mark == "failed"]
+        if enabled and len(failed) == len(enabled):
+            parts.append("Last scan failed.")
+        elif failed:
+            parts.append("Last scan failed for " + ", ".join(failed) + ".")
+    failed_files = _files_failed_sentence(state.file_failures)
+    if failed_files:
+        parts.append(failed_files)
+    return " ".join(parts)
 
 
 def scan_status_text(state: ScanState, timer_enabled: bool) -> str:

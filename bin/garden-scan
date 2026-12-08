@@ -305,13 +305,99 @@ def _git_config(repo: Optional[Path], key: str) -> str:
     return _git(repo, extra, timeout=4).strip()
 
 
+def linked_gitdir(repo: Path) -> Optional[Path]:
+    pointer = repo / ".git"
+    try:
+        if not pointer.is_file():
+            return None
+        text = pointer.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    lines = text.strip().splitlines()
+    if not lines or not lines[0].startswith("gitdir:"):
+        return None
+    raw = lines[0].split(":", 1)[1].strip()
+    if not raw:
+        return None
+    gitdir = Path(raw)
+    if not gitdir.is_absolute():
+        gitdir = repo / gitdir
+    try:
+        return gitdir.resolve()
+    except OSError:
+        return gitdir
+
+
+def main_checkout(repo: Path) -> Path:
+    gitdir = linked_gitdir(repo)
+    if gitdir is None:
+        return repo
+    try:
+        raw = (gitdir / "commondir").read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return repo
+    if not raw:
+        return repo
+    common = Path(raw)
+    if not common.is_absolute():
+        common = gitdir / common
+    try:
+        common = common.resolve()
+    except OSError:
+        return repo
+    if common.name == ".git" and common.parent.is_dir():
+        return common.parent
+    if common.is_dir():
+        return common
+    return repo
+
+
 def repo_label(repo: Path) -> str:
-    return g.display_path(repo, Path.home())
+    return g.display_path(main_checkout(repo), Path.home())
+
+
+def _linked_checkouts(repo: Path) -> List[Path]:
+    try:
+        if not (repo / ".git").is_dir():
+            return []
+        own = repo.resolve()
+    except OSError:
+        return []
+    code, stdout, failure = _git_run(repo, ["worktree", "list", "--porcelain"], timeout=4)
+    if g.process_failed(code, failure):
+        return []
+    found: List[Path] = []
+    for line in stdout.splitlines():
+        if not line.startswith("worktree "):
+            continue
+        raw = line[len("worktree "):].strip()
+        if not raw:
+            continue
+        path = Path(raw)
+        try:
+            resolved = path.resolve()
+        except OSError:
+            continue
+        if resolved == own or resolved in found:
+            continue
+        found.append(resolved)
+    return found
 
 
 def discover_repos(roots: List[str]) -> List[Path]:
     found: List[Path] = []
     seen: Set[str] = set()
+
+    def add(path: Path) -> None:
+        try:
+            key = str(path.resolve())
+        except OSError:
+            key = str(path)
+        if key in seen:
+            return
+        seen.add(key)
+        found.append(path)
+
     for raw in roots:
         if not g.validate_root(raw):
             continue
@@ -329,10 +415,13 @@ def discover_repos(roots: List[str]) -> List[Path]:
             dirnames[:] = [d for d in dirnames if _walk_into(Path(dirpath), d)]
             if (Path(dirpath) / ".git").exists():
                 repo = Path(dirpath)
-                key = str(repo)
-                if key not in seen:
-                    seen.add(key)
-                    found.append(repo)
+                add(repo)
+                for extra in _linked_checkouts(repo):
+                    try:
+                        extra.relative_to(root)
+                    except ValueError:
+                        continue
+                    add(extra)
                 dirnames[:] = []
     found.sort(key=lambda p: str(p).lower())
     return found
@@ -740,6 +829,7 @@ def _git_probe(settings: Dict[str, Any], repos: List[Path], today: date) -> g.Pr
     ok = True
     saw_email = False
     events: List[Dict[str, Any]] = []
+    seen_hash: Set[str] = set()
     for repo in active:
         emails = _emails_for_repo(configured, global_email, repo, settings)
         if not emails:
@@ -749,7 +839,13 @@ def _git_probe(settings: Dict[str, Any], repos: List[Path], today: date) -> g.Pr
         if g.process_failed(code, failure):
             ok = False
             continue
-        events.extend(_parse_git_log(stdout, repo, emails, pattern))
+        for event in _parse_git_log(stdout, repo, emails, pattern):
+            digest = event.get("hash")
+            if isinstance(digest, str) and digest:
+                if digest in seen_hash:
+                    continue
+                seen_hash.add(digest)
+            events.append(event)
     if not saw_email:
         return g.ProbeOff()
     if ok:
@@ -809,13 +905,30 @@ def _worktree_status(repo: Path) -> Optional[Tuple[str, int]]:
     return branch, dirty
 
 
+def _project_checkouts(repos: List[Path]) -> List[Path]:
+    chosen: Dict[str, Path] = {}
+    order: List[str] = []
+    for path in repos:
+        label = repo_label(path)
+        previous = chosen.get(label)
+        if previous is None:
+            chosen[label] = path
+            order.append(label)
+            continue
+        if linked_gitdir(previous) is not None and linked_gitdir(path) is None:
+            chosen[label] = path
+    return [chosen[label] for label in order]
+
+
 def _worktrees(repos: List[Path], exclude: List[str]) -> Dict[str, Tuple[str, int]]:
     found: Dict[str, Tuple[str, int]] = {}
     for repo in _active_repos(repos, exclude):
         status = _worktree_status(repo)
         if status is None:
             continue
-        found[repo_label(repo)] = status
+        label = repo_label(repo)
+        if label not in found or linked_gitdir(repo) is None:
+            found[label] = status
     return found
 
 
@@ -878,7 +991,8 @@ def build_heatmap(
     visible = _visible_events(events, repos, exclude, start)
     parsed = state if isinstance(state, g.ScanState) else g.parse_scan_state(state if isinstance(state, dict) else None)
     covered = g.cover_days(visible, parsed, start, today, moves)
-    days_out = {iso: day.as_heatmap_day() for iso, day in covered.items()}
+    agent_lens = settings.get("agentCounterLens") is True
+    days_out = {iso: day.as_heatmap_day(agent_lens=agent_lens) for iso, day in covered.items()}
     today_iso = today.isoformat()
     today_row = days_out.get(today_iso) or {}
     total_slots = sum(int(row.get("observedSlots") or 0) for row in days_out.values())
@@ -907,15 +1021,26 @@ def build_heatmap(
         "totalSlots": total_slots,
         "activeDays": active_days,
         "roots": settings.get("roots") or [],
-        "repos": [{"path": str(p), "name": p.name, "label": repo_label(p), "muted": muted(p, settings.get("excludeRepos") or [])} for p in repos],
+        "repos": [
+            {
+                "path": str(p),
+                "name": main_checkout(p).name,
+                "label": repo_label(p),
+                "muted": muted(p, settings.get("excludeRepos") or []),
+            }
+            for p in _project_checkouts(repos)
+        ],
         "sources": settings.get("sources"),
         "slotMinutes": settings.get("slotMinutes") or 30,
         "review": g.collect_review(review_rows, today),
         "yearNote": g.year_square_note(days_out),
         "activity": activity,
         "scanStatus": g.scan_status_text(parsed, enabled),
+        "scanWarning": g.scan_header_warning(parsed, enabled),
+        "lastAttemptAt": parsed.last_attempt_at,
         "fileFailures": list(parsed.file_failures),
         "timerEnabled": enabled,
+        "agentCounterLens": agent_lens,
         "dayNotes": day_notes,
     }
 
@@ -992,6 +1117,7 @@ def _print_sheet(result: str, token: str, sheet: Dict[str, Any]) -> None:
         "hardSkipNote": sheet["hardSkipNote"],
         "authorEmails": sheet["authorEmails"],
         "repoEmails": sheet["repoEmails"],
+        "agentCounterLens": sheet.get("agentCounterLens") is True,
     }
     sys.stdout.write(json.dumps(payload, separators=(",", ":")) + "\n")
     sys.stdout.flush()
@@ -1141,6 +1267,22 @@ def cmd_set_repo_emails(repo: str, raw_emails: str) -> int:
                 _print_sheet("reject", "email", _sheet(settings, force_offers=False))
                 return 1
             updated = g.apply_repo_emails(settings, text, cleaned)
+        save_settings(updated)
+        _print_sheet("ok", "", _sheet(updated, force_offers=False))
+        return 0
+
+    return with_lock(run)
+
+
+def cmd_set_agent_counter_lens(raw: str) -> int:
+    choice = (raw or "").strip().lower()
+    if choice not in ("on", "off"):
+        print("Pass on or off.", file=sys.stderr)
+        return 2
+
+    def run() -> int:
+        settings = load_settings()
+        updated = g.apply_agent_counter_lens(settings, choice == "on")
         save_settings(updated)
         _print_sheet("ok", "", _sheet(updated, force_offers=False))
         return 0
@@ -1348,6 +1490,7 @@ Project windows overlap. These flags do not add them into machine hours.
   --set-day-note DATE TEXT
   --set-repo-emails REPO email@host
   --set-ignore PATTERN
+  --set-agent-counter-lens on|off
   --add-root PATH
   --remove-root PATH
   --mute REPO
@@ -1526,6 +1669,9 @@ def main(argv: List[str]) -> int:
     if "--set-ignore" in argv:
         i = argv.index("--set-ignore")
         return cmd_set_ignore(argv[i + 1] if i + 1 < len(argv) else "")
+    if "--set-agent-counter-lens" in argv:
+        i = argv.index("--set-agent-counter-lens")
+        return cmd_set_agent_counter_lens(argv[i + 1] if i + 1 < len(argv) else "")
     if "--install-timer" in argv:
         return install_timer(prefix, run_systemctl=use_systemd)
     if "--uninstall-timer" in argv:

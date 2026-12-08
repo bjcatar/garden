@@ -56,6 +56,8 @@ Panel {
   property double lastScanAt: 0
 
   property bool pinToday: false
+  property double clockMs: 0
+  readonly property bool previewMode: Quickshell.env("GARDEN_PREVIEW") === "1"
   property string panelView: "year"
   property bool weekCopied: false
   property bool resumeCopied: false
@@ -309,12 +311,14 @@ Panel {
   }
 
   function refresh() {
+    if (root.previewMode) return
     if (scanProc.running) return
     root.lastScanAt = Date.now()
     scanProc.running = true
   }
 
   function scanIfStale() {
+    if (root.previewMode) return
     if (scanProc.running) return
     if (root.lastScanAt > 0 && (Date.now() - root.lastScanAt) < 30000) {
       if (dataFile) dataFile.reload()
@@ -324,9 +328,50 @@ Panel {
   }
 
   function maybeFirstScan(empty) {
+    if (root.previewMode) {
+      root.firstScanDone = true
+      return
+    }
     if (root.firstScanDone) return
     root.firstScanDone = true
     if (empty) root.refresh()
+  }
+
+  function scanAgeText() {
+    var at = root.snapshot.lastAttemptAt
+    if (typeof at !== "number" || !isFinite(at) || at <= 0) return ""
+    var now = root.clockMs > 0 ? root.clockMs : Date.now()
+    return Heatmap.relativeAge(at, now)
+  }
+
+  function headerWarning() {
+    if (root.scanHint) return root.scanHint
+    var warning = root.snapshot.scanWarning
+    if (typeof warning === "string") return warning
+    if (root.snapshot.timerEnabled === false) return "Timer off."
+    var fails = root.snapshot.fileFailures || []
+    if (fails.length) return ["Files failed in", fails.join(", ")].join(" ") + "."
+    return ""
+  }
+
+  function keyHintLine() {
+    var bits = ["Esc close"]
+    if (!root.settingsOpen && root.panelView === "year")
+      bits.push("arrows or h j k l move the day")
+    else if (!root.settingsOpen)
+      bits.push("left and right change view")
+    if (!root.settingsOpen && root.panelView === "week")
+      bits.push("c copy week")
+    bits.push("r or Enter refresh")
+    bits.push("Tab panels")
+    return bits.join(" · ")
+  }
+
+  function agentSlotMarked(index) {
+    if (root.snapshot.agentCounterLens !== true) return false
+    var marks = (root.selectedDay && root.selectedDay.agentSlots) || []
+    for (var i = 0; i < marks.length; i++) if (marks[i] === index) return true
+    return false
   }
 
   function runSettings(action, args) {
@@ -418,11 +463,16 @@ Panel {
   }
 
   function scanStatusLine() {
+    var _ = root.clockMs
     var status = root.snapshot.scanStatus
-    if (status) return status
-    if (root.snapshot.timerEnabled === true)
-      return "No successful scan yet. Timer enabled."
-    return "No successful scan yet. Timer off."
+    var line = ""
+    if (status) line = status
+    else if (root.snapshot.timerEnabled === true)
+      line = "No successful scan yet. Timer enabled."
+    else
+      line = "No successful scan yet. Timer off."
+    var age = root.scanAgeText()
+    return age ? line + " " + age : line
   }
 
   function finishSettingsCommand(code, captured) {
@@ -565,6 +615,15 @@ Panel {
     onTriggered: root.resumeCopied = false
   }
 
+  Timer {
+    id: ageTimer
+    interval: 15000
+    repeat: true
+    running: root.opened
+    triggeredOnStart: true
+    onTriggered: root.clockMs = Date.now()
+  }
+
   Process {
     id: noteProc
     onExited: function(code) {
@@ -701,10 +760,12 @@ Panel {
           }
 
           Text {
-            visible: root.scanHint !== ""
+            visible: root.headerWarning() !== ""
             width: parent.width - parent.leftPadding - parent.rightPadding
-            text: root.scanHint
-            color: root.dim
+            text: root.headerWarning()
+            textFormat: Text.PlainText
+            color: root.accent
+            font.bold: true
             wrapMode: Text.WordWrap
             font.pixelSize: Style.font.caption
             font.family: root.contentFontFamily
@@ -714,7 +775,10 @@ Panel {
             visible: root.panelView === "year" && !root.settingsOpen
             width: parent.width - parent.leftPadding - parent.rightPadding
             textFormat: Text.PlainText
-            text: root.scanStatusLine()
+            text: {
+              var _ = root.clockMs
+              return root.scanStatusLine()
+            }
             color: root.dim
             wrapMode: Text.WordWrap
             font.pixelSize: Style.font.caption
@@ -1284,6 +1348,15 @@ Panel {
                             }
                             border.color: (root.dayOutline(modelData) && modelData.date !== root.todayIso && root.selectedDate !== modelData.date) ? root.dim : root.accent
                             opacity: modelData.inRange ? 1 : 0
+                            Rectangle {
+                              width: 3
+                              height: 3
+                              radius: 1
+                              x: parent.width - width - 1
+                              y: 1
+                              color: root.accent
+                              visible: root.snapshot.agentCounterLens === true && (modelData.agentSlots || []).length > 0
+                            }
                             MouseArea {
                               anchors.fill: parent
                               enabled: modelData.inRange
@@ -1292,18 +1365,7 @@ Panel {
                               onClicked: root.selectedDate = modelData.date
                               PanelToolTip {
                                 visible: parent.containsMouse && modelData.inRange
-                                text: {
-                                  if (modelData.label) return modelData.label
-                                  var cov = modelData.coverage || ""
-                                  if (cov === "unknown")
-                                    return "not monitored yet · " + Heatmap.prettyDate(modelData.date)
-                                  if (cov === "git-history-only") {
-                                    var c = modelData.commits || 0
-                                    return (c ? (c + " commit" + (c === 1 ? "" : "s") + " · ") : "") + "git history only · " + Heatmap.prettyDate(modelData.date)
-                                  }
-                                  var n = (modelData.observedSlots !== undefined) ? modelData.observedSlots : (modelData.slots || 0)
-                                  return Heatmap.hoursActive(n) + "h on this PC · " + Heatmap.prettyDate(modelData.date)
-                                }
+                                text: modelData.hover || "no data/unknown"
                                 fontFamily: root.contentFontFamily
                               }
                             }
@@ -1404,6 +1466,8 @@ Panel {
                 width: Math.max(2, Math.floor((body.width - body.leftPadding - body.rightPadding - 47) / 48))
                 height: 8
                 radius: 1
+                border.width: root.agentSlotMarked(index) ? 1 : 0
+                border.color: root.accent
                 color: {
                   var _ = root.dataRev
                   var d = root.selectedDay || {}
@@ -1445,6 +1509,7 @@ Panel {
                 if (info.git) bits.push(info.git + " commit" + (info.git === 1 ? "" : "s"))
                 if (info.file) bits.push(info.file + " file" + (info.file === 1 ? "" : "s"))
                 if (info.move) bits.push(info.move)
+                if (root.agentSlotMarked(s)) bits.push("agent counter moved")
                 var repos = info.repos || []
                 if (repos.length) bits.push(repos.join(", "))
                 lines.push(bits.join(" · "))
@@ -1505,13 +1570,39 @@ Panel {
               width: parent.width
               textFormat: Text.PlainText
               text: {
-                var _ = root.dataRev
+                var _ = root.dataRev + root.clockMs
                 return root.scanStatusLine()
               }
               wrapMode: Text.WordWrap
               color: root.dim
               font.family: root.contentFontFamily
               font.pixelSize: Style.font.caption
+            }
+
+            Text {
+              text: root.sheet.agentCounterLens === true ? "Hide agent counter" : "Show agent counter"
+              color: root.accent
+              font.family: root.contentFontFamily
+              font.pixelSize: Style.font.bodySmall
+              font.bold: true
+              MouseArea {
+                anchors.fill: parent
+                cursorShape: Qt.PointingHandCursor
+                enabled: !settingsProc.running
+                onClicked: root.runSettings("lens", [
+                  "--set-agent-counter-lens",
+                  root.sheet.agentCounterLens === true ? "off" : "on"
+                ])
+              }
+            }
+
+            Text {
+              width: parent.width
+              text: "Marks half-hours when an agent counter moved."
+              color: root.dim
+              font.family: root.contentFontFamily
+              font.pixelSize: Style.font.caption
+              wrapMode: Text.WordWrap
             }
 
             Text {
@@ -1877,6 +1968,16 @@ Panel {
                 }
               }
             }
+          }
+
+          Text {
+            id: keyHints
+            width: parent.width - parent.leftPadding - parent.rightPadding
+            text: root.keyHintLine()
+            color: root.dim
+            font.family: root.contentFontFamily
+            font.pixelSize: Style.font.caption
+            wrapMode: Text.WordWrap
           }
         }
       }

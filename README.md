@@ -1,8 +1,8 @@
 # Garden
 
-A private year of **coding on this Omarchy machine**.
+A private year of coding on this Omarchy machine. A heatmap of sampled half-hours with a file change in folders you watch, plus your own local git commits.
 
-Not GitHub.com. Not the Agents token meter. A square is a **half-hour with a file change** in a folder you chose, or a git commit **you** authored (pale tile if git-only). Six commits without a save still add nothing to the headline. A blank day is sampled only when a successful file walk covered that day. Until then, the day stays unmarked.
+A square is a **half-hour with a file change** in a folder you chose, or a git commit **you** authored (pale tile if git-only). Six commits without a save still add nothing to the headline. A blank day is sampled only when a successful file walk covered that day. Until then, the day stays unmarked.
 
 Apple Silicon / arm64 (aarch64) is supported: pure Python and QML, no native binaries.
 
@@ -76,7 +76,7 @@ Default watch: `~/Projects`. Open **Settings** on the panel to add or remove a f
 
 This week names the latest file in a run by its path. Projects name that path on the latest file save. A path is not an agent.
 
-Agent token totals are **not** squares and are not shown in the panel.
+Agent counters do not light a square. Settings can mark a half-hour when an agent counter moved. That marker stays off until you turn it on.
 
 ## Data (all on this PC)
 

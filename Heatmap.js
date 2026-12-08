@@ -40,6 +40,16 @@ function hoursActive(slots) {
   return (slots || 0) * 0.5
 }
 
+function relativeAge(unixSeconds, nowMs) {
+  if (typeof unixSeconds !== "number" || !isFinite(unixSeconds) || unixSeconds <= 0) return ""
+  var seconds = Math.floor(nowMs / 1000 - unixSeconds)
+  if (seconds < 0) return ""
+  if (seconds < 60) return "0m ago"
+  if (seconds < 3600) return Math.floor(seconds / 60) + "m ago"
+  if (seconds < 86400) return Math.floor(seconds / 3600) + "h ago"
+  return Math.floor(seconds / 86400) + "d ago"
+}
+
 function buildWeeks(startIso, endIso, days) {
   var start = parseIso(startIso)
   var end = parseIso(endIso)
@@ -64,7 +74,9 @@ function buildWeeks(startIso, endIso, days) {
         repos: cell && cell.repos ? cell.repos : [],
         paint: cell && cell.paint ? cell.paint : "",
         label: cell && cell.label ? cell.label : "",
-        headline: cell && cell.headline ? cell.headline : ""
+        headline: cell && cell.headline ? cell.headline : "",
+        hover: cell && cell.hover ? cell.hover : "no data/unknown",
+        agentSlots: cell && cell.agentSlots ? cell.agentSlots : []
       })
       cursor.setDate(cursor.getDate() + 1)
     }

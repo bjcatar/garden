@@ -227,6 +227,27 @@ ShellRoot {
           check(!barHeld("a", api), "Popout switch left hover suppressed")
         check(!garden.popoutSwitchClosing, "Popout switch flag stayed set")
 
+        garden.clockMs = Date.now()
+        garden.snapshot = {
+          lastAttemptAt: Math.floor(garden.clockMs / 1000) - 180,
+          timerEnabled: true,
+          scanStatus: "Last scan test. Timer enabled.",
+          scanWarning: ""
+        }
+        check(garden.scanAgeText() === "3m ago", "Relative age was " + garden.scanAgeText())
+        check(garden.scanStatusLine().indexOf("3m ago") >= 0, "Last scan line omitted the age")
+        garden.snapshot = { lastAttemptAt: Math.floor(garden.clockMs / 1000) + 60, scanWarning: "", timerEnabled: true }
+        check(garden.scanAgeText() === "", "A future stamp was shown as an age")
+        garden.snapshot = { timerEnabled: false, scanWarning: "Timer off." }
+        check(garden.headerWarning() === "Timer off.", "Header warning was " + garden.headerWarning())
+        garden.panelView = "year"
+        garden.settingsOpen = false
+        check(garden.keyHintLine().indexOf("Esc close") >= 0, "Esc hint missing")
+        check(garden.keyHintLine().indexOf("c copy week") < 0, "Year hints listed the week copy key")
+        garden.panelView = "week"
+        check(garden.keyHintLine().indexOf("c copy week") >= 0, "Week hints omitted copy")
+        check(garden.previewMode === false, "Preview mode was on without GARDEN_PREVIEW")
+
         child.open = Qt.binding(function() { return garden.opened })
         otherWindow.open = Qt.binding(function() { return other.opened })
         check(!child.open, "KeyboardPanel stayed open after dismiss")
