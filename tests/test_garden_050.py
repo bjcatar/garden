@@ -9,7 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -279,11 +279,59 @@ class FixtureTests(unittest.TestCase):
         self.assertNotIn("agent edit", blob)
         self.assertIs(settings["agentCounterLens"], False)
 
+    def test_fixture_fills_every_week_of_the_visible_year(self):
+        now = datetime(2026, 10, 24, 12, 0).timestamp()
+        first = fixture.fixture_events(TODAY)
+        self.assertEqual(first, fixture.fixture_events(TODAY))
+        snap = fixture.fixture_snapshot(TODAY, now)
+        start = date.fromisoformat(snap["range"]["start"])
+        end = date.fromisoformat(snap["range"]["end"])
+        self.assertEqual(start, TODAY - timedelta(days=364))
+        self.assertEqual(end, TODAY)
+        days = snap["days"]
+        self.assertEqual(days[TODAY.isoformat()]["observedSlots"], 4)
+        months: dict[str, int] = {}
+        weekday_active = weekday_total = weekend_active = weekend_total = 0
+        busiest = 0
+        week = start - timedelta(days=(start.weekday() + 1) % 7)
+        while week <= end:
+            visible = []
+            for offset in range(7):
+                day = week + timedelta(days=offset)
+                if day < start or day > end:
+                    continue
+                row = days[day.isoformat()]
+                self.assertNotIn(row["coverage"], ("unknown", "gap"), day.isoformat())
+                visible.append(row)
+                observed = int(row["observedSlots"])
+                busiest = max(busiest, observed)
+                month = day.isoformat()[:7]
+                months[month] = months.get(month, 0) + observed
+                if day.weekday() >= 5:
+                    weekend_total += 1
+                    weekend_active += observed > 0
+                else:
+                    weekday_total += 1
+                    weekday_active += observed > 0
+                for name in row["repos"]:
+                    self.assertIn(name, {"garden", "dotfiles", "notes"})
+            self.assertTrue(visible)
+            self.assertTrue(any(int(row["observedSlots"]) > 0 for row in visible), week.isoformat())
+            week += timedelta(days=7)
+        self.assertGreaterEqual(busiest, 4)
+        self.assertTrue(months)
+        self.assertTrue(all(count > 0 for count in months.values()), months)
+        self.assertGreater(weekday_active / weekday_total, weekend_active / weekend_total)
+        text = json.dumps(snap)
+        self.assertNotIn(str(Path.home()), text)
+        self.assertNotIn("/home/", text)
+        self.assertNotIn("/Users/", text)
+
 
 class ListingTests(unittest.TestCase):
     def test_manifest_description_matches_the_readme(self):
         manifest = json.loads((ROOT / "manifest.json").read_text(encoding="utf-8"))
-        self.assertEqual(manifest["version"], "0.5.0")
+        self.assertEqual(manifest["version"], "0.5.1")
         self.assertEqual(manifest["description"], DESCRIPTION)
         readme = (ROOT / "README.md").read_text(encoding="utf-8")
         self.assertIn(DESCRIPTION, readme)
