@@ -123,9 +123,13 @@ class SettingsSheetTests(unittest.TestCase):
         self.assertEqual(sheet["hardSkipNote"], NOTE)
         self.assertEqual(
             set(sheet),
-            {"version", "roots", "offers", "mutes", "openRepos", "subject", "hardSkipNote", "authorEmails", "repoEmails"},
+            {
+                "version", "roots", "offers", "mutes", "openRepos", "subject",
+                "hardSkipNote", "authorEmails", "repoEmails", "agentCounterLens",
+            },
         )
         self.assertEqual(sheet["authorEmails"], [])
+        self.assertIs(sheet["agentCounterLens"], False)
 
     def test_add_keeps_the_first_spelling_and_remove_clears_either(self):
         added = g.apply_add_root({"roots": []}, "~/Projects", home=self.home)
