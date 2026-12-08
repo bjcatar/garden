@@ -181,7 +181,10 @@ class ExternalHelperTests(unittest.TestCase):
             elif origin == "dotted":
                 git(repo, "config", "filter.a.b.clean", command)
                 git(repo, "config", "filter.a.b.required", "true")
-            driver = "a.b" if origin == "dotted" else "evil"
+            elif origin == "equals":
+                git(repo, "config", "filter.a=b.clean", command)
+                git(repo, "config", "filter.a=b.required", "true")
+            driver = {"dotted": "a.b", "equals": "a=b"}.get(origin, "evil")
             (repo / ".gitattributes").write_text(f"* filter={driver}\n", encoding="utf-8")
             snap = run_scan(
                 root,
@@ -212,6 +215,9 @@ class ExternalHelperTests(unittest.TestCase):
 
     def test_dotted_filter_driver_does_not_run_when_git_source_is_off(self):
         self._scan_planted("dotted", git_on=False)
+
+    def test_filter_driver_with_equals_does_not_run_when_git_source_is_off(self):
+        self._scan_planted("equals", git_on=False)
 
     def test_submodule_filter_does_not_run_when_git_source_is_off(self):
         with tempfile.TemporaryDirectory() as raw:
