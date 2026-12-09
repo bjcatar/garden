@@ -124,7 +124,7 @@ function buildWeeks(startIso, endIso, days) {
         paint: cell && cell.paint ? cell.paint : "",
         label: cell && cell.label ? cell.label : "",
         headline: cell && cell.headline ? cell.headline : "",
-        hover: cell && cell.hover ? cell.hover : "no data/unknown",
+        hover: cell && cell.hover ? cell.hover : "not monitored yet",
         agentSlots: cell && cell.agentSlots ? cell.agentSlots : []
       })
       cursor.setDate(cursor.getDate() + 1)

@@ -2199,8 +2199,12 @@ def day_hover(day: DayCoverage, *, agent_lens: bool = False) -> str:
         text = "git history only"
         if day.repos:
             text += " · " + ", ".join(day.repos)
+    elif day.coverage == "sampled":
+        text = "no file changes in the sampled window"
+    elif day.coverage == "gap":
+        text = "no successful scan"
     else:
-        text = "no data/unknown"
+        text = "not monitored yet"
     if agent_lens and day.agent_slots:
         text += " · agent counter moved"
     return text

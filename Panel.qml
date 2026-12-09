@@ -62,11 +62,13 @@ Panel {
   property bool weekCopied: false
   property bool resumeCopied: false
   property string selectedProject: ""
+  property bool keepYearSelection: false
   property bool popoutSwitchClosing: false
 
   onPanelViewChanged: {
     weekCopied = false
     if (panelView === "year") root.revealYear()
+    if (!root.settingsOpen) root.focusKeys()
   }
 
   readonly property var activityReport: {
@@ -178,6 +180,7 @@ Panel {
       panelView = "year"
       viewedWeek = ""
       selectedProject = ""
+      root.keepYearSelection = false
       pinToday = true
       selectedDate = todayIso
       root.revealYear()
@@ -185,7 +188,7 @@ Panel {
       weekCopied = false
       resumeCopied = false
       settingsOpen = false
-      if (rootField) rootField.focus = false
+      root.releaseEditors()
       setCenterHoverRevealSuppressed(false)
     }
   }
@@ -212,12 +215,47 @@ Panel {
 
   function revealYear() {
     if (!root.opened || root.panelView !== "year" || root.settingsOpen) return
+    if (root.keepYearSelection) {
+      root.keepYearSelection = false
+      if (yearFlick) yearFlick.holdToday = false
+      var picked = root.selectedDate
+      Qt.callLater(function() { if (yearFlick) root.scrollYearTo(picked) })
+      return
+    }
     root.selectedDate = root.todayIso
     if (!yearFlick) return
     yearFlick.holdToday = true
     Qt.callLater(function() {
       if (yearFlick) yearFlick.scrollToToday()
     })
+  }
+
+  function selectYearDay(iso) {
+    if (!iso) return
+    root.pinToday = false
+    root.selectedDate = iso
+    if (root.panelView === "year") {
+      root.keepYearSelection = false
+      if (yearFlick) yearFlick.holdToday = false
+      root.scrollYearTo(iso)
+      return
+    }
+    root.keepYearSelection = true
+    root.panelView = "year"
+  }
+
+  function releaseEditors() {
+    if (rootField) rootField.focus = false
+    if (noteField) noteField.focus = false
+    if (dayNoteField) dayNoteField.focus = false
+    if (emailRepoField) emailRepoField.focus = false
+    if (emailField) emailField.focus = false
+    if (ignoreField) ignoreField.focus = false
+  }
+
+  function focusKeys() {
+    root.releaseEditors()
+    if (root.opened && keyCatcher) keyCatcher.forceActiveFocus()
   }
 
   function localTodayIso() {
@@ -510,9 +548,9 @@ Panel {
   }
 
   function close() {
-    // Release the input surfaces before doing optional bar/field cleanup.
+    root.releaseEditors()
     root.controller.hide()
-    if (rootField) rootField.focus = false
+    root.releaseEditors()
     setCenterHoverRevealSuppressed(false)
   }
 
@@ -562,6 +600,7 @@ Panel {
     var next = Heatmap.addDays(iso, delta)
     if (next < first || next > last) return
     if (root.snapshot.days && root.snapshot.days[next] === undefined) return
+    root.pinToday = false
     root.selectedDate = next
     if (yearFlick) yearFlick.holdToday = false
     root.scrollYearTo(next)
@@ -1073,10 +1112,7 @@ Panel {
                       anchors.fill: parent
                       enabled: !modelData.future
                       cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
-                      onClicked: {
-                        root.selectedDate = modelData.date
-                        root.panelView = "year"
-                      }
+                      onClicked: root.selectYearDay(modelData.date)
                     }
                   }
                   Text {
@@ -1404,10 +1440,10 @@ Panel {
                               enabled: modelData.inRange
                               hoverEnabled: true
                               cursorShape: Qt.PointingHandCursor
-                              onClicked: root.selectedDate = modelData.date
+                              onClicked: root.selectYearDay(modelData.date)
                               PanelToolTip {
                                 visible: parent.containsMouse && modelData.inRange
-                                text: modelData.hover || "no data/unknown"
+                                text: modelData.hover || "not monitored yet"
                                 fontFamily: root.contentFontFamily
                               }
                             }
