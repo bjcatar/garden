@@ -348,7 +348,7 @@ class YearScrollTests(unittest.TestCase):
 class ListingTests(unittest.TestCase):
     def test_manifest_description_matches_the_readme(self):
         manifest = json.loads((ROOT / "manifest.json").read_text(encoding="utf-8"))
-        self.assertEqual(manifest["version"], "0.5.2")
+        self.assertEqual(manifest["version"], "0.5.3")
         self.assertEqual(manifest["description"], DESCRIPTION)
         readme = (ROOT / "README.md").read_text(encoding="utf-8")
         self.assertIn(DESCRIPTION, readme)

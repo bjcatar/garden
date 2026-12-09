@@ -355,7 +355,9 @@ Panel {
   function keyHintLine() {
     var bits = ["Esc close"]
     if (!root.settingsOpen && root.panelView === "year")
-      bits.push("arrows or h j k l move the day")
+      bits.push("h/left and l/right change week, k/up and j/down change day")
+    else if (!root.settingsOpen && root.panelView === "projects")
+      bits.push("left and right change view, k/up and j/down change project")
     else if (!root.settingsOpen)
       bits.push("left and right change view")
     if (!root.settingsOpen && root.panelView === "week")
@@ -552,13 +554,50 @@ Panel {
   }
 
   function moveDay(delta) {
-    if (!weeks.length) return
-    var iso = selectedDate || todayIso
-    var d = Heatmap.parseIso(iso)
-    d.setDate(d.getDate() + delta)
-    var next = Heatmap.isoLocal(d)
-    if (snapshot.days && snapshot.days[next] !== undefined)
-      selectedDate = next
+    var range = root.snapshot.range || {}
+    var first = range.start
+    var last = range.end || root.todayIso
+    var iso = root.selectedDate || last
+    if (!first || !iso || !delta) return
+    var next = Heatmap.addDays(iso, delta)
+    if (next < first || next > last) return
+    if (root.snapshot.days && root.snapshot.days[next] === undefined) return
+    root.selectedDate = next
+    if (yearFlick) yearFlick.holdToday = false
+    root.scrollYearTo(next)
+  }
+
+  function moveYear(dx, dy) {
+    root.moveDay(Heatmap.yearMoveDelta(dx, dy))
+  }
+
+  function scrollYearTo(iso) {
+    if (!yearFlick || yearFlick.width < 1 || !root.weeks.length) return
+    var range = root.snapshot.range || {}
+    if (!range.start) return
+    var cell = Heatmap.yearCell(iso, range.start)
+    var stride = root.cell + root.gap
+    var x = cell.column * stride
+    var left = yearFlick.contentX
+    var right = left + yearFlick.width
+    var edge = x + stride
+    if (x < left)
+      yearFlick.contentX = Math.max(0, x)
+    else if (edge > right)
+      yearFlick.contentX = Math.max(0, Math.min(yearFlick.contentWidth - yearFlick.width, edge - yearFlick.width))
+  }
+
+  function moveProject(dy) {
+    var rows = root.projectRows || []
+    if (!rows.length || !dy) return
+    var names = []
+    for (var i = 0; i < rows.length; i++) names.push(rows[i].name)
+    var index = names.indexOf(root.selectedProject)
+    if (index < 0) index = dy > 0 ? -1 : names.length
+    var next = index + dy
+    if (next < 0) next = 0
+    if (next >= names.length) next = names.length - 1
+    root.selectedProject = names[next]
   }
 
   FileView {
@@ -678,13 +717,13 @@ Panel {
       onActivateRequested: root.refresh()
       onMoveRequested: function(dx, dy) {
         if (root.settingsOpen) return
-        if (root.panelView !== "year") {
-          if (dx < 0) root.stepView(-1)
-          else if (dx > 0) root.stepView(1)
+        if (root.panelView === "year") {
+          if (dx !== 0 || dy !== 0) root.moveYear(dx, dy)
           return
         }
-        if (dx !== 0) root.moveDay(dx)
-        if (dy !== 0) root.moveDay(dy * 7)
+        if (root.panelView === "projects" && dy !== 0) root.moveProject(dy)
+        if (dx < 0) root.stepView(-1)
+        else if (dx > 0) root.stepView(1)
       }
       onTextKey: function(t) {
         if (t === "r" || t === "R") root.refresh()

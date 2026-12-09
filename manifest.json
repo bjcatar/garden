@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "bjcatar.garden",
   "name": "Garden",
-  "version": "0.5.2",
+  "version": "0.5.3",
   "author": "bjcatar",
   "license": "MIT",
   "description": "A private year of coding on this Omarchy machine. A heatmap of sampled half-hours with a file change in folders you watch, plus your own local git commits.",
