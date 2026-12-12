@@ -504,6 +504,7 @@ def settings_sheet(
         "authorEmails": emails,
         "repoEmails": repo_email_rows,
         "agentCounterLens": normalized.get("agentCounterLens") is True,
+        "agentsCollecting": (normalized.get("sources") or {}).get("agents") is True,
     }
 
 

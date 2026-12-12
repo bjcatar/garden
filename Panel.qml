@@ -1711,7 +1711,9 @@ Panel {
 
             Text {
               width: parent.width
-              text: "Marks half-hours when an agent counter moved."
+              text: root.sheet.agentsCollecting === true
+                ? "Marks half-hours when an agent counter moved."
+                : "Agent collection is off, so this stays empty. Set sources.agents to true in settings.json to record counters."
               color: root.dim
               font.family: root.contentFontFamily
               font.pixelSize: Style.font.caption

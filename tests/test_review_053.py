@@ -65,6 +65,18 @@ class NonUtf8ListingTests(unittest.TestCase):
             self.assertFalse(any(event.get("repo") == scan.repo_label(bad) for event in probe.events))
 
 
+class AgentCollectionTests(unittest.TestCase):
+    def test_the_lens_says_collection_is_off_until_the_source_is_on(self):
+        off = g.settings_sheet(g.DEFAULT_SETTINGS, [], None, home=Path("/tmp"))
+        self.assertIs(off["agentsCollecting"], False)
+        on = g.settings_sheet({"sources": {"agents": True}}, [], None, home=Path("/tmp"))
+        self.assertIs(on["agentsCollecting"], True)
+        self.assertIs(on["agentCounterLens"], False)
+        panel = (ROOT / "Panel.qml").read_text(encoding="utf-8")
+        self.assertIn("Agent collection is off, so this stays empty.", panel)
+        self.assertIn("Set sources.agents to true in settings.json to record counters.", panel)
+
+
 class RecomputeLockTests(unittest.TestCase):
     def test_recompute_reads_the_ledger_under_the_lock(self):
         inside = {"lock": False, "ledger": False}

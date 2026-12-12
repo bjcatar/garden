@@ -126,8 +126,10 @@ class SettingsSheetTests(unittest.TestCase):
             {
                 "version", "roots", "offers", "mutes", "openRepos", "subject",
                 "hardSkipNote", "authorEmails", "repoEmails", "agentCounterLens",
+                "agentsCollecting",
             },
         )
+        self.assertIs(sheet["agentsCollecting"], False)
         self.assertEqual(sheet["authorEmails"], [])
         self.assertIs(sheet["agentCounterLens"], False)
 

@@ -1233,6 +1233,7 @@ def _print_sheet(result: str, token: str, sheet: Dict[str, Any]) -> None:
         "authorEmails": sheet["authorEmails"],
         "repoEmails": sheet["repoEmails"],
         "agentCounterLens": sheet.get("agentCounterLens") is True,
+        "agentsCollecting": sheet.get("agentsCollecting") is True,
     }
     sys.stdout.write(json.dumps(payload, separators=(",", ":")) + "\n")
     sys.stdout.flush()
