@@ -51,6 +51,8 @@ Panel {
   property var weeks: []
   property var monthLabels: []
   property string selectedDate: ""
+  property string dayNoteDate: ""
+  property string weekNoteKey: ""
   property string scanHint: ""
   property bool firstScanDone: false
   property double lastScanAt: 0
@@ -456,6 +458,7 @@ Panel {
   function syncNoteField() {
     if (noteField && noteField.activeFocus) return
     var week = root.shownWeek
+    root.weekNoteKey = week && week.start ? week.start : ""
     if (noteField) noteField.text = week && typeof week.note === "string" ? week.note : ""
   }
 
@@ -463,21 +466,21 @@ Panel {
     if (dayNoteField && dayNoteField.activeFocus) return
     var notes = root.snapshot && root.snapshot.dayNotes
     var text = ""
-    if (notes && root.selectedDate && typeof notes[root.selectedDate] === "string")
-      text = notes[root.selectedDate]
+    root.dayNoteDate = root.selectedDate
+    if (notes && root.dayNoteDate && typeof notes[root.dayNoteDate] === "string")
+      text = notes[root.dayNoteDate]
     if (dayNoteField) dayNoteField.text = text
   }
 
   function saveWeekNote() {
-    var week = root.shownWeek
-    if (!week || !week.start || noteProc.running) return
-    noteProc.command = ["python3", "-u", root.scanBin(), "--set-week-note", week.start, noteField ? noteField.text : ""]
+    if (!root.weekNoteKey || noteProc.running) return
+    noteProc.command = ["python3", "-u", root.scanBin(), "--set-week-note", root.weekNoteKey, noteField ? noteField.text : ""]
     noteProc.running = true
   }
 
   function saveDayNote() {
-    if (!root.selectedDate || noteProc.running) return
-    noteProc.command = ["python3", "-u", root.scanBin(), "--set-day-note", root.selectedDate, dayNoteField ? dayNoteField.text : ""]
+    if (!root.dayNoteDate || noteProc.running) return
+    noteProc.command = ["python3", "-u", root.scanBin(), "--set-day-note", root.dayNoteDate, dayNoteField ? dayNoteField.text : ""]
     noteProc.running = true
   }
 

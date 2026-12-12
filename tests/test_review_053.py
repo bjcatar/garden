@@ -64,6 +64,21 @@ class NonUtf8ListingTests(unittest.TestCase):
             self.assertFalse(any(event.get("repo") == scan.repo_label(bad) for event in probe.events))
 
 
+class NoteTargetTests(unittest.TestCase):
+    def test_a_focused_note_keeps_the_date_it_was_loaded_for(self):
+        panel = (ROOT / "Panel.qml").read_text(encoding="utf-8")
+        day = panel.split("function syncDayNote()", 1)[1].split("function saveWeekNote()", 1)[0]
+        self.assertLess(day.find("activeFocus) return"), day.find("root.dayNoteDate = root.selectedDate"))
+        save_day = panel.split("function saveDayNote()", 1)[1].split("function saveRepoEmails()", 1)[0]
+        self.assertIn('"--set-day-note", root.dayNoteDate', save_day)
+        self.assertNotIn("root.selectedDate", save_day)
+        week = panel.split("function syncNoteField()", 1)[1].split("function syncDayNote()", 1)[0]
+        self.assertLess(week.find("activeFocus) return"), week.find("root.weekNoteKey"))
+        save_week = panel.split("function saveWeekNote()", 1)[1].split("function saveDayNote()", 1)[0]
+        self.assertIn('"--set-week-note", root.weekNoteKey', save_week)
+        self.assertNotIn("week.start", save_week)
+
+
 class FutureMtimeTests(unittest.TestCase):
     def test_a_future_mtime_does_not_land_on_tomorrow(self):
         with tempfile.TemporaryDirectory() as raw:
