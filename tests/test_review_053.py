@@ -65,6 +65,37 @@ class NonUtf8ListingTests(unittest.TestCase):
             self.assertFalse(any(event.get("repo") == scan.repo_label(bad) for event in probe.events))
 
 
+class RecomputeLockTests(unittest.TestCase):
+    def test_recompute_reads_the_ledger_under_the_lock(self):
+        inside = {"lock": False, "ledger": False}
+        originals = (scan.with_lock, scan.load_ledger, scan.load_settings, scan.load_notes)
+
+        def locked(fn):
+            inside["lock"] = True
+            try:
+                return fn()
+            finally:
+                inside["lock"] = False
+
+        def ledger():
+            inside["ledger"] = inside["lock"]
+            return [{"type": "file", "day": "2026-10-20", "slot": 4, "repo": "garden", "path": "a.py"}]
+
+        scan.with_lock = locked
+        scan.load_ledger = ledger
+        scan.load_settings = lambda: {"excludeRepos": []}
+        scan.load_notes = lambda: {"weeks": {}, "days": {}}
+        try:
+            week = scan._recompute_week(
+                {"range": {"start": "2026-10-01", "end": "2026-10-24"}, "days": {}, "repos": []},
+                date(2026, 10, 20),
+            )
+        finally:
+            scan.with_lock, scan.load_ledger, scan.load_settings, scan.load_notes = originals
+        self.assertTrue(inside["ledger"])
+        self.assertIn("a.py", week["markdown"])
+
+
 class CheckoutChoiceTests(unittest.TestCase):
     def test_branch_and_dirty_follow_the_most_recent_checkout(self):
         with tempfile.TemporaryDirectory() as raw:

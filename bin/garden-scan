@@ -1717,7 +1717,11 @@ def _week_anchor_date(argv: List[str], today: date) -> Tuple[Optional[date], Opt
 
 def _recompute_week(snap: Dict[str, Any], anchor: date) -> Optional[Dict[str, Any]]:
     today = _export_today(snap)
-    settings = load_settings()
+
+    def read():
+        return load_settings(), load_ledger(), load_notes()
+
+    settings, ledger, notes = with_lock(read)
     repos: List[Path] = []
     for row in snap.get("repos") or []:
         if isinstance(row, dict) and row.get("path"):
@@ -1737,7 +1741,7 @@ def _recompute_week(snap: Dict[str, Any], anchor: date) -> Optional[Dict[str, An
     subject_pattern = settings.get("ignoreSubject")
     week = g.summarize_activity(
         _visible_events(
-            load_ledger(),
+            ledger,
             repos,
             exclude,
             start,
@@ -1747,7 +1751,6 @@ def _recompute_week(snap: Dict[str, Any], anchor: date) -> Optional[Dict[str, An
         coverage,
         week_of=anchor,
     )["week"]
-    notes = load_notes()
     return g.apply_week_note(week, notes["weeks"].get(str(week.get("start") or ""), ""))
 
 
