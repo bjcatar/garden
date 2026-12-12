@@ -109,23 +109,18 @@ class InstallTimerTests(unittest.TestCase):
             "is-active": (3, "inactive\n"),
         }
 
-        def run(cmd, **kwargs):
+        def run(cmd, timeout, **kwargs):
             code, out = answers[cmd[2]]
+            return code, out, None
 
-            class Result:
-                returncode = code
-                stdout = out
-
-            return Result()
-
-        orig = scan.subprocess.run
-        scan.subprocess.run = run
+        orig = scan._run_cmd
+        scan._run_cmd = run
         try:
             self.assertFalse(scan.timer_enabled())
             answers["is-active"] = (0, "active\n")
             self.assertTrue(scan.timer_enabled())
         finally:
-            scan.subprocess.run = orig
+            scan._run_cmd = orig
 
     def test_uninstall_reports_systemctl_failure(self):
         orig = scan._systemctl_user
@@ -148,6 +143,48 @@ class InstallTimerTests(unittest.TestCase):
                 self.assertEqual(rc, 1)
         finally:
             scan._systemctl_user = orig
+
+    def test_a_symlinked_unit_file_is_not_read(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            secret = root / "secret"
+            secret.write_text("UNIT-SECRET-TOKEN\n", encoding="utf-8")
+            unit = root / "plugin" / "systemd"
+            unit.mkdir(parents=True)
+            (unit / "garden-scan.service").symlink_to(secret)
+            saved = scan.PLUGIN_ROOT
+            scan.PLUGIN_ROOT = root / "plugin"
+            dest = root / "user"
+            try:
+                rc = scan.install_timer(dest, run_systemctl=False)
+            finally:
+                scan.PLUGIN_ROOT = saved
+            self.assertEqual(rc, 1)
+            self.assertFalse((dest / "garden-scan.service").exists())
+            blob = ""
+            if dest.exists():
+                blob = "\n".join(
+                    path.read_text(encoding="utf-8")
+                    for path in dest.iterdir()
+                    if path.is_file()
+                )
+            self.assertNotIn("UNIT-SECRET-TOKEN", blob)
+
+    def test_an_oversized_unit_file_is_refused(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            unit = root / "plugin" / "systemd"
+            unit.mkdir(parents=True)
+            (unit / "garden-scan.service").write_bytes(b"A" * (scan._UNIT_READ_CAP + 1))
+            saved = scan.PLUGIN_ROOT
+            scan.PLUGIN_ROOT = root / "plugin"
+            dest = root / "user"
+            try:
+                rc = scan.install_timer(dest, run_systemctl=False)
+            finally:
+                scan.PLUGIN_ROOT = saved
+            self.assertEqual(rc, 1)
+            self.assertFalse((dest / "garden-scan.service").exists())
 
 
 if __name__ == "__main__":
