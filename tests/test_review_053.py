@@ -74,6 +74,14 @@ class DocTests(unittest.TestCase):
         readme = (ROOT / "README.md").read_text(encoding="utf-8")
         self.assertIn("When daylight saving time repeats an hour, both occurrences share that slot", readme)
 
+    def test_the_preview_source_is_the_fixture_launch(self):
+        page = (ROOT / "docs" / "PUBLISH.md").read_text(encoding="utf-8")
+        self.assertIn("python3 scripts/garden-fixture.py --launch", page)
+        self.assertIn("panel region only", page)
+        self.assertIn("scrolled to today", page)
+        self.assertNotIn("grim", page)
+        self.assertNotIn("spectacle", page)
+
 
 class ClipboardTests(unittest.TestCase):
     def test_copy_waits_for_the_clipboard_exit_code(self):
