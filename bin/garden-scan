@@ -1340,6 +1340,15 @@ def _named_repo_under_roots(raw: str, roots: List[str], home: Path) -> Optional[
     return None
 
 
+def _refresh_heatmap_from_ledger(settings: Dict[str, Any]) -> None:
+    repos = discover_repos(settings.get("roots") or [])
+    state = g.parse_scan_state(load_state())
+    snap = build_heatmap(settings, state, repos, load_ledger(), None, load_notes())
+    exclude = settings.get("excludeRepos") or []
+    g.attach_left_off(snap.get("activity") or {}, _worktrees(repos, exclude if isinstance(exclude, list) else []))
+    atomic_replace(HEATMAP_PATH, json.dumps(snap) + "\n")
+
+
 def cmd_forget(raw: str) -> int:
     def run() -> int:
         settings = load_settings()
@@ -1361,6 +1370,7 @@ def cmd_forget(raw: str) -> int:
             return 1
         body, removed = g.forget_ledger_text(text, target, home)
         atomic_replace(LEDGER_PATH, body)
+        _refresh_heatmap_from_ledger(settings)
         print(f"ok {removed}")
         return 0
 
@@ -1619,7 +1629,8 @@ Project windows overlap. These flags do not add them into machine hours.
   --stdout        scan, then print today's slot counts as JSON
   --help          show this help
 
-  --forget REPO   drop that repo's ledger events; a mute is left in place
+  --forget REPO   drop that repo's ledger rows and refresh the heatmap.
+                  Does not mute the repo. The next scan imports its git history again.
   --set-week-note DATE TEXT
   --set-day-note DATE TEXT
   --set-repo-emails REPO email@host

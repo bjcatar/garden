@@ -115,6 +115,16 @@ class ForgetTests(unittest.TestCase):
             self.assertEqual(stat.S_IMODE(ledger.stat().st_mode), 0o600)
             saved = json.loads(settings_path.read_text(encoding="utf-8"))
             self.assertEqual(saved["excludeRepos"], ["~/Projects/garden"])
+            heatmap = json.loads((state / "heatmap.json").read_text(encoding="utf-8"))
+            names = [project.get("name") for project in heatmap["activity"]["projects"]]
+            self.assertIn("~/Projects/other", names)
+            self.assertNotIn("~/Projects/garden", names)
+            help_text = subprocess.run(
+                [sys.executable, str(BIN / "garden-scan"), "--help"],
+                capture_output=True, text=True, env=env, check=False,
+            )
+            self.assertIn("Does not mute the repo.", help_text.stdout)
+            self.assertIn("The next scan imports its git history again.", help_text.stdout)
 
 
 class WeekNavigationTests(unittest.TestCase):
