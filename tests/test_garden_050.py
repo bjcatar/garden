@@ -200,7 +200,8 @@ class AgentLensTests(unittest.TestCase):
         self.assertNotIn("agent edit", panel)
         marked = panel.split("function agentSlotMarked", 1)[1].split("function ", 1)[0]
         self.assertIn("agentCounterLens !== true", marked)
-        at = datetime(2026, 10, 24, 11, 57)
+        at = datetime.combine(date.today(), datetime.min.time()).replace(hour=11, minute=57)
+        iso = at.date().isoformat()
         snap = scan.build_heatmap(
             {
                 "roots": [],
@@ -212,11 +213,11 @@ class AgentLensTests(unittest.TestCase):
             _state(at, agents="ok"),
             [],
             [
-                {"type": "file", "day": "2026-10-24", "slot": 20, "repo": "garden", "path": "a.py"},
-                {"type": "agent", "day": "2026-10-24", "slot": 22, "agent": "bot"},
+                {"type": "file", "day": iso, "slot": 20, "repo": "garden", "path": "a.py"},
+                {"type": "agent", "day": iso, "slot": 22, "agent": "bot"},
             ],
         )
-        row = snap["days"]["2026-10-24"]
+        row = snap["days"][iso]
         self.assertEqual(snap["lastAttemptAt"], at.timestamp())
         self.assertIs(snap["agentCounterLens"], False)
         self.assertNotIn("agentSlots", row)
