@@ -9,7 +9,7 @@ import sys
 import tempfile
 import time
 import unittest
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -62,6 +62,18 @@ class NonUtf8ListingTests(unittest.TestCase):
             self.assertNotIn(scan.repo_label(good), probe.paths)
             self.assertTrue(any(event.get("path") == "ok.py" for event in probe.events))
             self.assertFalse(any(event.get("repo") == scan.repo_label(bad) for event in probe.events))
+
+
+class IgnoreSubjectReadTests(unittest.TestCase):
+    def test_a_stored_commit_is_filtered_when_it_is_read(self):
+        events = [
+            {"type": "git", "day": "2026-10-24", "slot": 10, "hash": "abc", "subject": "vault backup: noon", "repo": "garden"},
+            {"type": "git", "day": "2026-10-24", "slot": 11, "hash": "def", "subject": "fix hover", "repo": "garden"},
+        ]
+        kept = scan._visible_events(events, [], [], date(2026, 10, 1))
+        self.assertEqual([event["subject"] for event in kept], ["fix hover"])
+        custom = scan._visible_events(events, [], [], date(2026, 10, 1), r"^fix")
+        self.assertEqual([event["subject"] for event in custom], ["vault backup: noon"])
 
 
 class DocTests(unittest.TestCase):

@@ -946,8 +946,10 @@ def _visible_events(
     repos: List[Path],
     exclude: List[str],
     start: date,
+    pattern: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
     start_iso = start.isoformat()
+    subject_pattern = pattern if isinstance(pattern, str) and pattern else g.DEFAULT_IGNORE_SUBJECT
     kept: List[Dict[str, Any]] = []
     for event in events:
         if not isinstance(event, dict):
@@ -956,6 +958,9 @@ def _visible_events(
         if not isinstance(day, str) or day < start_iso:
             continue
         if _event_muted(event, repos, exclude):
+            continue
+        subject = event.get("subject")
+        if event.get("type") == "git" and g.ignore_subject(subject if isinstance(subject, str) else "", subject_pattern):
             continue
         kept.append(event)
     return kept
@@ -1062,7 +1067,14 @@ def build_heatmap(
         events = load_ledger()
     raw_exclude = settings.get("excludeRepos") or []
     exclude = [str(item) for item in raw_exclude] if isinstance(raw_exclude, list) else []
-    visible = _visible_events(events, repos, exclude, start)
+    subject_pattern = settings.get("ignoreSubject")
+    visible = _visible_events(
+        events,
+        repos,
+        exclude,
+        start,
+        subject_pattern if isinstance(subject_pattern, str) else None,
+    )
     parsed = state if isinstance(state, g.ScanState) else g.parse_scan_state(state if isinstance(state, dict) else None)
     covered = g.cover_days(visible, parsed, start, today, moves)
     agent_lens = settings.get("agentCounterLens") is True
@@ -1682,8 +1694,15 @@ def _recompute_week(snap: Dict[str, Any], anchor: date) -> Optional[Dict[str, An
     for iso, row in days.items():
         if isinstance(row, dict) and isinstance(row.get("coverage"), str):
             coverage[str(iso)] = row["coverage"]
+    subject_pattern = settings.get("ignoreSubject")
     week = g.summarize_activity(
-        _visible_events(load_ledger(), repos, exclude, start),
+        _visible_events(
+            load_ledger(),
+            repos,
+            exclude,
+            start,
+            subject_pattern if isinstance(subject_pattern, str) else None,
+        ),
         today,
         coverage,
         week_of=anchor,
