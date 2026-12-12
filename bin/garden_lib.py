@@ -773,6 +773,10 @@ def _parse_event(raw: Any) -> Optional[tuple]:
     subject = raw.get("subject")
     raw_path = raw.get("path")
     path = raw_path.strip().replace("\\", "/") if isinstance(raw_path, str) else ""
+    raw_mtime = raw.get("mtime")
+    mtime = None
+    if isinstance(raw_mtime, (int, float)) and not isinstance(raw_mtime, bool):
+        mtime = float(raw_mtime)
     return (
         when,
         slot,
@@ -781,6 +785,7 @@ def _parse_event(raw: Any) -> Optional[tuple]:
         digest.strip() if isinstance(digest, str) else "",
         subject.strip() if isinstance(subject, str) else "",
         path,
+        mtime,
     )
 
 
@@ -858,7 +863,7 @@ def _keep_file(kept: Optional[tuple], slot: int, cell: Mapping[str, Any]) -> Opt
 
 def _week_spans(rows: Sequence[tuple], week_start: date, today: date) -> List[Dict[str, Any]]:
     by_day: Dict[date, Dict[int, Dict[str, Any]]] = {}
-    for order, (when, slot, kind, repo, _digest, _subject, path) in enumerate(rows):
+    for order, (when, slot, kind, repo, _digest, _subject, path, *_rest) in enumerate(rows):
         if when < week_start or when > today:
             continue
         cell = by_day.setdefault(when, {}).setdefault(
@@ -917,7 +922,7 @@ def _span_payload(
 
 def _attach_also(projects: List[Dict[str, Any]], rows: Sequence[tuple]) -> None:
     present: Dict[tuple, Set[str]] = {}
-    for when, slot, _kind, repo, _digest, _subject, _path in rows:
+    for when, slot, _kind, repo, _digest, _subject, _path, *_rest in rows:
         if repo:
             present.setdefault((when, slot), set()).add(repo)
     for project in projects:
@@ -946,16 +951,33 @@ def _touch_path(rows: Sequence[tuple], last: tuple) -> str:
     return kept
 
 
+def _later_touch(row: tuple, last: Optional[tuple]) -> bool:
+    """Same day and slot: the later mtime wins when both rows have one. Otherwise listing order wins."""
+    if last is None:
+        return True
+    if (row[0], row[1]) != (last[0], last[1]):
+        return (row[0], row[1]) > (last[0], last[1])
+    row_m = row[7] if len(row) > 7 else None
+    last_m = last[7] if len(last) > 7 else None
+    if (
+        isinstance(row_m, float)
+        and isinstance(last_m, float)
+        and row_m != last_m
+    ):
+        return row_m > last_m
+    return True
+
+
 def _project_payload(name: str, rows: Sequence[tuple], limit_windows: Optional[int]) -> Dict[str, Any]:
     by_day: Dict[date, Dict[int, Set[str]]] = {}
     active_days: Set[date] = set()
     last: Optional[tuple] = None
     for row in rows:
-        when, slot, kind, _repo, _digest, _subject, _path = row
+        when, slot, kind, _repo, _digest, _subject, _path, *_rest = row
         by_day.setdefault(when, {}).setdefault(slot, set()).add(kind)
         if kind in _OBSERVED:
             active_days.add(when)
-        if last is None or (when, slot) >= (last[0], last[1]):
+        if _later_touch(row, last):
             last = row
     windows: List[Dict[str, Any]] = []
     for when in sorted(by_day):
@@ -1113,7 +1135,7 @@ def summarize_activity(
     day_commits: Dict[date, List[tuple]] = {}
     day_projects: Dict[date, Set[str]] = {}
     for row in rows:
-        when, slot, kind, repo, _digest, _subject, _path = row
+        when, slot, kind, repo, _digest, _subject, _path, *_rest = row
         if repo:
             day_projects.setdefault(when, set()).add(repo)
         if kind == "git":

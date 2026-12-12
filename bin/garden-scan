@@ -596,6 +596,7 @@ def _parse_file_listing(
             "slot": index,
             "repo": repo_label(repo),
             "path": rel,
+            "mtime": st.st_mtime,
         })
     return events
 
@@ -669,6 +670,7 @@ def file_events_dir(
                 "slot": index,
                 "repo": repo_label(root),
                 "path": rel,
+                "mtime": st.st_mtime,
             })
     return events
 

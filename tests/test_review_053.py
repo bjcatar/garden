@@ -65,6 +65,32 @@ class NonUtf8ListingTests(unittest.TestCase):
             self.assertFalse(any(event.get("repo") == scan.repo_label(bad) for event in probe.events))
 
 
+class MtimeTieTests(unittest.TestCase):
+    def test_the_later_mtime_names_the_project_when_the_slot_matches(self):
+        events = [
+            {"type": "file", "day": "2026-10-24", "slot": 28, "repo": "garden", "path": "src/early.py", "mtime": 200.0},
+            {"type": "file", "day": "2026-10-24", "slot": 28, "repo": "garden", "path": "src/late.py", "mtime": 100.0},
+        ]
+        touched = g.summarize_activity(events, date(2026, 10, 24))["projects"][0]["lastTouched"]
+        self.assertEqual(touched["path"], "src/early.py")
+        listed = [
+            {"type": "file", "day": "2026-10-24", "slot": 28, "repo": "garden", "path": "src/old.py"},
+            {"type": "file", "day": "2026-10-24", "slot": 28, "repo": "garden", "path": "src/new.py"},
+        ]
+        plain = g.summarize_activity(listed, date(2026, 10, 24))["projects"][0]["lastTouched"]
+        self.assertEqual(plain["path"], "src/new.py")
+
+    def test_a_file_event_keeps_its_mtime(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            path = root / "now.py"
+            path.write_text("x\n", encoding="utf-8")
+            stamped = path.stat().st_mtime
+            events = scan.file_events_dir(root, 0)
+            self.assertEqual(events[0]["path"], "now.py")
+            self.assertEqual(events[0]["mtime"], stamped)
+
+
 class LedgerCompactTests(unittest.TestCase):
     def test_compaction_drops_events_older_than_365_days_and_stays_put(self):
         today = date(2026, 10, 24)
