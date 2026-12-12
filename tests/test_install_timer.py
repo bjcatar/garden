@@ -34,7 +34,8 @@ class InstallTimerTests(unittest.TestCase):
             self.assertTrue((dest / "garden-scan.service").is_file())
             self.assertTrue((dest / "garden-scan.timer").is_file())
             text = (dest / "garden-scan.service").read_text(encoding="utf-8")
-            self.assertIn(f"ExecStart=/usr/bin/python3 {scan.PLUGIN_ROOT}/bin/garden-scan", text)
+            quoted = f'ExecStart=/usr/bin/python3 "{scan.PLUGIN_ROOT}/bin/garden-scan"'
+            self.assertIn(quoted, text)
             self.assertNotIn("%h/.config/omarchy/plugins/bjcatar.garden", text)
 
     def test_a_failed_stage_does_not_replace_the_live_units(self):

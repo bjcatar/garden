@@ -265,18 +265,18 @@ class WorktreeTests(unittest.TestCase):
             (repo / "c.py").write_text("c\n", encoding="utf-8")
             (repo / "d.py").write_text("d\n", encoding="utf-8")
             calls = []
-            real = subprocess.run
+            real = subprocess.Popen
 
             def capture(cmd, **kwargs):
                 calls.append((cmd, kwargs.get("shell", False)))
                 return real(cmd, **kwargs)
 
-            subprocess.run = capture
+            subprocess.Popen = capture
             try:
                 status = scan._worktree_status(repo)
                 missing = scan._worktree_status(Path(raw) / "absent")
             finally:
-                subprocess.run = real
+                subprocess.Popen = real
         self.assertEqual(status, ("feat/x", 4))
         self.assertIsNone(missing)
         self.assertGreaterEqual(len(calls), 2)
@@ -517,27 +517,36 @@ class StatePermissionTests(unittest.TestCase):
     def test_git_receives_the_path_as_one_argument(self):
         scan = load_scan("garden_scan_wave_argv")
         seen = {}
-        real = subprocess.run
+
+        class _Done:
+            returncode = 1
+
+            def communicate(self, timeout=None):
+                return "", ""
 
         def capture(cmd, **kwargs):
-            seen["cmd"] = cmd
+            seen["cmd"] = list(cmd)
             seen["shell"] = kwargs.get("shell", False)
-            return real(["git", "--version"], capture_output=True, text=True, check=False)
+            return _Done()
 
-        subprocess.run = capture
-        try:
-            scan._git_run(Path("/tmp/my repo; rm -rf x"), ["status", "--porcelain"], timeout=3)
-        finally:
-            subprocess.run = real
-        self.assertIsInstance(seen["cmd"], list)
-        self.assertFalse(seen["shell"])
-        self.assertIn("core.fsmonitor=", seen["cmd"])
-        self.assertIn("core.hooksPath=/dev/null", seen["cmd"])
-        self.assertLess(seen["cmd"].index("core.fsmonitor="), seen["cmd"].index("-C"))
-        self.assertEqual(
-            seen["cmd"][seen["cmd"].index("-C"):],
-            ["-C", "/tmp/my repo; rm -rf x", "status", "--porcelain"],
-        )
+        real = subprocess.Popen
+        with tempfile.TemporaryDirectory() as raw:
+            repo = Path(raw) / "my repo; rm -rf x"
+            (repo / ".git").mkdir(parents=True)
+            subprocess.Popen = capture
+            try:
+                scan._git_run(repo, ["status", "--porcelain"], timeout=3)
+            finally:
+                subprocess.Popen = real
+            self.assertIsInstance(seen["cmd"], list)
+            self.assertFalse(seen["shell"])
+            self.assertIn("core.fsmonitor=", seen["cmd"])
+            self.assertIn("core.hooksPath=/dev/null", seen["cmd"])
+            self.assertLess(seen["cmd"].index("core.fsmonitor="), seen["cmd"].index("-C"))
+            self.assertEqual(
+                seen["cmd"][seen["cmd"].index("-C"):],
+                ["-C", str(repo), "status", "--porcelain"],
+            )
 
 
 class CoverageHealthTests(unittest.TestCase):

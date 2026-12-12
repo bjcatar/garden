@@ -412,7 +412,7 @@ class AgentSourceTests(unittest.TestCase):
 
 
 class AuthorEmailTests(unittest.TestCase):
-    def test_repo_email_counts_when_the_list_is_only_the_global_address(self):
+    def test_a_repo_local_email_is_not_appended_to_the_global_address(self):
         with tempfile.TemporaryDirectory() as raw:
             repo = init_repo(Path(raw) / "work", email="work@x.com")
             (repo / "a.py").write_text("x\n", encoding="utf-8")
@@ -431,18 +431,27 @@ class AuthorEmailTests(unittest.TestCase):
                 counted = scan._git_probe(auto, [repo], date.today())
                 chosen = g.normalize_settings({"authorEmails": ["other@x.com"], "sources": {"git": True}})
                 skipped = scan._git_probe(chosen, [repo], date.today())
+                override = g.normalize_settings({
+                    "authorEmails": ["home@x.com"],
+                    "repoEmails": {scan.repo_label(repo): ["work@x.com"]},
+                    "sources": {"git": True},
+                })
+                explicit = scan._git_probe(override, [repo], date.today())
             finally:
                 scan._git_config = real
-        self.assertTrue(counted.events)
-        self.assertEqual(counted.events[0]["type"], "git")
+        self.assertEqual(counted.events, ())
         self.assertEqual(skipped.events, ())
+        self.assertTrue(explicit.events)
+        self.assertEqual(explicit.events[0]["type"], "git")
+        self.assertNotIn("work@x.com", g.EMAIL_GAP_HINT)
         sheet = g.settings_sheet(
             auto, [], {"version": "0.3.2"}, home=Path(raw),
-            author_emails=["home@x.com", "work@x.com"],
+            author_emails=["home@x.com"],
         )
-        self.assertEqual(sheet["authorEmails"], ["home@x.com", "work@x.com"])
+        self.assertEqual(sheet["authorEmails"], ["home@x.com"])
         panel = (ROOT / "Panel.qml").read_text(encoding="utf-8")
         self.assertIn("Commit emails:", panel)
+        self.assertIn("modelData.emailHint", panel)
         self.assertIn("observedSlotIndexes", panel)
 
 
@@ -702,16 +711,23 @@ class GitOverrideTests(unittest.TestCase):
             g.expand_root = lambda raw_root, home_path: Path(raw_root)
             cmds = []
             real_run = subprocess.run
+            real_popen = subprocess.Popen
 
             def capture(cmd, **kwargs):
                 cmds.append(list(cmd))
                 return real_run(cmd, **kwargs)
 
+            def capture_popen(cmd, **kwargs):
+                cmds.append(list(cmd))
+                return real_popen(cmd, **kwargs)
+
             subprocess.run = capture
+            subprocess.Popen = capture_popen
             try:
                 scan.scan()
             finally:
                 subprocess.run = real_run
+                subprocess.Popen = real_popen
                 scan.timer_enabled = saved_timer
                 g.validate_root, g.expand_root = saved_validate, saved_expand
                 for name, value in saved.items():

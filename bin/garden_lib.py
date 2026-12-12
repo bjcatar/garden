@@ -685,6 +685,55 @@ def ledger_keep_start(today: date) -> date:
     return today - timedelta(days=LEDGER_KEEP_DAYS - 1)
 
 
+def cap_ledger_text(text: str, limit: int) -> tuple[str, bool]:
+    """Keep the newest lines that fit in limit bytes. The bool is true when lines were dropped."""
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit < 0:
+        raise ValueError("limit")
+    raw = (text or "").encode("utf-8")
+    if len(raw) <= limit:
+        return text or "", False
+    tail = raw[-limit:]
+    newline = tail.find(b"\n")
+    if newline >= 0:
+        tail = tail[newline + 1:]
+    body = tail.decode("utf-8", errors="replace")
+    if body and not body.endswith("\n"):
+        body += "\n"
+    return body, True
+
+
+EMAIL_GAP_HINT = "commits by a different address aren't counted, add it in Settings"
+
+
+def attach_email_hints(activity: Dict[str, Any], labels: Sequence[str]) -> None:
+    """Mark projects whose commits were skipped. The hint does not include an address."""
+    if not isinstance(activity, dict) or not labels:
+        return
+    projects = activity.get("projects")
+    if not isinstance(projects, list):
+        projects = []
+        activity["projects"] = projects
+    by_name: Dict[str, Dict[str, Any]] = {}
+    for project in projects:
+        if isinstance(project, dict) and isinstance(project.get("name"), str):
+            by_name[project["name"]] = project
+    for label in labels:
+        if not isinstance(label, str) or not label:
+            continue
+        project = by_name.get(label)
+        if project is None:
+            project = {
+                "name": label,
+                "touched": "",
+                "windows": [],
+                "recentCommits": [],
+                "thisWeek": False,
+            }
+            projects.append(project)
+            by_name[label] = project
+        project["emailHint"] = EMAIL_GAP_HINT
+
+
 def compact_ledger_text(text: str, cutoff: date) -> str:
     """Drop events before cutoff. Malformed lines stay. A second call returns the same text."""
     cutoff_iso = cutoff.isoformat()

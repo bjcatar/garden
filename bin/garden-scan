@@ -9,6 +9,7 @@ import fcntl
 import json
 import os
 import re
+import signal
 import stat
 import subprocess
 import sys
@@ -45,6 +46,25 @@ SKIP_DIR_NAMES = {
 MAX_DEPTH = 6
 GIT_TIMEOUT = 12
 _FUTURE_MTIME_SKEW = 120
+_GIT_LOG_CAP = 400
+_FILE_EVENT_CAP = 2000
+_WORKTREE_CAP = 32
+_LEDGER_BYTE_CAP = 2 * 1024 * 1024
+_JSON_CAP = 8 * 1024 * 1024
+_GIT_ENV_DROP = frozenset({
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_INDEX_FILE",
+    "GIT_NAMESPACE",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_COUNT",
+})
+_trusted_roots: List[Path] = []
+_email_gaps: List[str] = []
+_scan_limits: Set[str] = set()
 _REPO_DIR_NAMES = {"build", "dist", "target", "vendor", "coverage"}
 _GIT_OVERRIDES = (
     "core.fsmonitor=",
@@ -57,9 +77,59 @@ _FILTER_COMMAND_KEY = re.compile(r"^filter\..+\.(clean|smudge|process)$", re.IGN
 _filter_blanks: Dict[str, Tuple[str, ...]] = {}
 
 
-def _read_json(path: Path, default: Any) -> Any:
+def _note_limit(name: str) -> None:
+    _scan_limits.add(name)
+
+
+def _read_capped(path: Path, limit: int, *, tail: bool = False) -> Tuple[Optional[str], bool]:
+    """Read one regular file without following a symlink.
+
+    (text, truncated). text is None when the path is missing, a symlink, or not a
+    regular file. A file larger than limit is refused unless tail is set, in which
+    case only the last limit bytes are read and truncated is true.
+    """
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
+        info = path.lstat()
+    except OSError:
+        return None, False
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+        return None, False
+    over = info.st_size > limit
+    if over and not tail:
+        return None, True
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return None, False
+    try:
+        try:
+            current = os.fstat(fd)
+        except OSError:
+            return None, False
+        if stat.S_ISLNK(current.st_mode) or not stat.S_ISREG(current.st_mode):
+            return None, False
+        over = current.st_size > limit
+        if over and not tail:
+            return None, True
+        if over:
+            os.lseek(fd, max(current.st_size - limit, 0), os.SEEK_SET)
+        try:
+            blob = os.read(fd, limit)
+        except OSError:
+            return None, False
+    finally:
+        os.close(fd)
+    return blob.decode("utf-8", errors="replace"), over
+
+
+def _read_json(path: Path, default: Any) -> Any:
+    text, truncated = _read_capped(path, _JSON_CAP, tail=False)
+    if text is None:
+        if truncated:
+            _note_limit("state")
+        return default
+    try:
+        return json.loads(text)
     except Exception:
         return default
 
@@ -256,8 +326,16 @@ def save_state(state: Dict[str, Any]) -> None:
     atomic_replace(STATE_PATH, json.dumps(state, indent=2) + "\n")
 
 
+def _git_env_dropped(key: str) -> bool:
+    return (
+        key in _GIT_ENV_DROP
+        or key.startswith("GIT_CONFIG_KEY_")
+        or key.startswith("GIT_CONFIG_VALUE_")
+    )
+
+
 def _git_child_env() -> Dict[str, str]:
-    env = dict(os.environ)
+    env = {key: value for key, value in os.environ.items() if not _git_env_dropped(key)}
     env[_GIT_BLANK_ENV] = ""
     env[_GIT_FALSE_ENV] = "false"
     return env
@@ -271,30 +349,48 @@ def _utf8_text(text: str) -> bool:
     return True
 
 
+def _kill_group(proc: subprocess.Popen) -> None:
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except OSError:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+    try:
+        proc.communicate(timeout=5)
+    except (subprocess.TimeoutExpired, OSError):
+        pass
+
+
 def _run_cmd(cmd: List[str], timeout: int) -> Tuple[Optional[int], str, Optional[str]]:
     try:
-        result = subprocess.run(
+        proc = subprocess.Popen(
             cmd,
-            capture_output=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             text=True,
             errors="surrogateescape",
-            timeout=timeout,
-            check=False,
+            start_new_session=True,
             shell=False,
             env=_git_child_env(),
         )
-    except subprocess.TimeoutExpired:
-        return None, "", "timeout"
     except FileNotFoundError:
         return None, "", "missing"
-    except UnicodeError:
-        return None, "", "decode"
     except OSError:
         return None, "", "os"
-    stdout = result.stdout or ""
+    try:
+        stdout, _stderr = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        _kill_group(proc)
+        return None, "", "timeout"
+    except UnicodeError:
+        _kill_group(proc)
+        return None, "", "decode"
+    stdout = stdout or ""
     if not _utf8_text(stdout):
-        return result.returncode, "", "decode"
-    return result.returncode, stdout, None
+        return proc.returncode, "", "decode"
+    return proc.returncode, stdout, None
 
 
 def _walk_into(parent: Path, name: str) -> bool:
@@ -302,7 +398,7 @@ def _walk_into(parent: Path, name: str) -> bool:
         return True
     if name not in _REPO_DIR_NAMES:
         return False
-    return (parent / name / ".git").exists()
+    return _git_kind(parent / name) in ("dir", "file")
 
 
 def _git_argv(repo: Optional[Path], args: List[str], extra: Tuple[str, ...] = ()) -> List[str]:
@@ -347,6 +443,8 @@ def _disabled_filter_commands(repo: Path) -> Tuple[Optional[str], Tuple[str, ...
 
 
 def _git_run(repo: Optional[Path], args: List[str], timeout: int = GIT_TIMEOUT) -> Tuple[Optional[int], str, Optional[str]]:
+    if repo is not None and not _git_accepted(repo):
+        return None, "", "outside"
     extra: Tuple[str, ...] = ()
     if repo is not None:
         failure, extra = _disabled_filter_commands(repo)
@@ -367,7 +465,77 @@ def _git_config(repo: Optional[Path], key: str) -> str:
     return _git(repo, extra, timeout=4).strip()
 
 
+def _git_kind(repo: Path) -> str:
+    """What .git is, without following a symlink. '' when there is no git metadata."""
+    try:
+        st = (repo / ".git").lstat()
+    except OSError:
+        return ""
+    if stat.S_ISLNK(st.st_mode):
+        return "symlink"
+    if st.st_uid != os.getuid():
+        return "foreign"
+    if stat.S_ISDIR(st.st_mode):
+        return "dir"
+    if stat.S_ISREG(st.st_mode):
+        return "file"
+    return ""
+
+
+def _nofollow_path(path: Path) -> Optional[Path]:
+    """Absolute path whose every component is a real directory or the final file. A symlink is None."""
+    if not path.is_absolute():
+        return None
+    current = Path(path.anchor)
+    for part in path.parts[1:]:
+        if part in ("", "."):
+            continue
+        if part == "..":
+            if current.parent == current:
+                return None
+            current = current.parent
+            continue
+        nxt = current / part
+        try:
+            st = nxt.lstat()
+        except OSError:
+            return None
+        if stat.S_ISLNK(st.st_mode):
+            return None
+        current = nxt
+    return current
+
+
+def _path_under(path: Path, root: Path) -> bool:
+    try:
+        path.relative_to(root)
+    except ValueError:
+        return False
+    return True
+
+
+def _remember_roots(roots: List[str]) -> None:
+    global _trusted_roots
+    trusted: List[Path] = []
+    for raw in roots:
+        if not g.validate_root(raw):
+            continue
+        try:
+            trusted.append(g.expand_root(raw, Path.home()).resolve())
+        except OSError:
+            continue
+    _trusted_roots = trusted
+
+
+def _common_allowed(common: Path) -> bool:
+    if not _trusted_roots:
+        return False
+    return any(_path_under(common, root) for root in _trusted_roots)
+
+
 def linked_gitdir(repo: Path) -> Optional[Path]:
+    if _git_kind(repo) != "file":
+        return None
     text = _read_bounded_regular(repo / ".git")
     if not text:
         return None
@@ -375,39 +543,77 @@ def linked_gitdir(repo: Path) -> Optional[Path]:
     if not lines or not lines[0].startswith("gitdir:"):
         return None
     raw = lines[0].split(":", 1)[1].strip()
-    if not raw:
+    if not raw or "\x00" in raw:
         return None
     gitdir = Path(raw)
     if not gitdir.is_absolute():
         gitdir = repo / gitdir
+    return _nofollow_path(gitdir)
+
+
+def _common_dir(gitdir: Path) -> Optional[Path]:
+    """Resolved commondir. None when the file is missing, so the gitdir is not used as a label."""
+    raw = _read_bounded_regular(gitdir / "commondir")
+    if raw is None:
+        return None
+    text = raw.strip()
+    if not text or "\x00" in text:
+        return None
+    common = Path(text.splitlines()[0].strip())
+    if not str(common):
+        return None
+    if not common.is_absolute():
+        common = gitdir / common
+    return _nofollow_path(common)
+
+
+def _checkout_from_common(common: Path) -> Optional[Path]:
+    if not _common_allowed(common):
+        return None
+    if common.name == ".git":
+        parent = common.parent
+        try:
+            st = parent.lstat()
+        except OSError:
+            return None
+        if stat.S_ISDIR(st.st_mode) and not stat.S_ISLNK(st.st_mode):
+            return parent
+        return None
     try:
-        return gitdir.resolve()
+        st = common.lstat()
     except OSError:
-        return gitdir
+        return None
+    if stat.S_ISDIR(st.st_mode) and not stat.S_ISLNK(st.st_mode):
+        return common
+    return None
+
+
+def _git_accepted(repo: Path) -> bool:
+    kind = _git_kind(repo)
+    if kind == "dir":
+        return True
+    if kind != "file":
+        return False
+    gitdir = linked_gitdir(repo)
+    if gitdir is None:
+        return False
+    common = _common_dir(gitdir)
+    if common is None:
+        return _common_allowed(gitdir)
+    return _checkout_from_common(common) is not None
 
 
 def main_checkout(repo: Path) -> Path:
     gitdir = linked_gitdir(repo)
     if gitdir is None:
         return repo
-    raw = _read_bounded_regular(gitdir / "commondir")
-    if not raw:
+    common = _common_dir(gitdir)
+    if common is None:
         return repo
-    raw = raw.strip()
-    if not raw:
+    checkout = _checkout_from_common(common)
+    if checkout is None:
         return repo
-    common = Path(raw)
-    if not common.is_absolute():
-        common = gitdir / common
-    try:
-        common = common.resolve()
-    except OSError:
-        return repo
-    if common.name == ".git" and common.parent.is_dir():
-        return common.parent
-    if common.is_dir():
-        return common
-    return repo
+    return checkout
 
 
 def repo_label(repo: Path) -> str:
@@ -415,9 +621,9 @@ def repo_label(repo: Path) -> str:
 
 
 def _linked_checkouts(repo: Path) -> List[Path]:
+    if _git_kind(repo) != "dir":
+        return []
     try:
-        if not (repo / ".git").is_dir():
-            return []
         own = repo.resolve()
     except OSError:
         return []
@@ -439,12 +645,17 @@ def _linked_checkouts(repo: Path) -> List[Path]:
         if resolved == own or resolved in found:
             continue
         found.append(resolved)
+        if len(found) > _WORKTREE_CAP:
+            _note_limit("worktrees")
+            return found[:_WORKTREE_CAP]
     return found
 
 
 def discover_repos(roots: List[str]) -> List[Path]:
     found: List[Path] = []
     seen: Set[str] = set()
+    worktrees = 0
+    _remember_roots(roots)
 
     def add(path: Path) -> None:
         try:
@@ -456,10 +667,21 @@ def discover_repos(roots: List[str]) -> List[Path]:
         seen.add(key)
         found.append(path)
 
-    for raw in roots:
-        if not g.validate_root(raw):
-            continue
-        root = g.expand_root(raw, Path.home()).resolve()
+    def add_worktree(path: Path) -> None:
+        nonlocal worktrees
+        try:
+            key = str(path.resolve())
+        except OSError:
+            key = str(path)
+        if key in seen:
+            return
+        if worktrees >= _WORKTREE_CAP:
+            _note_limit("worktrees")
+            return
+        add(path)
+        worktrees += 1
+
+    for root in _trusted_roots:
         for dirpath, dirnames, _files in os.walk(root, followlinks=False):
             rel = Path(dirpath)
             try:
@@ -471,15 +693,21 @@ def discover_repos(roots: List[str]) -> List[Path]:
                 dirnames[:] = []
                 continue
             dirnames[:] = [d for d in dirnames if _walk_into(Path(dirpath), d)]
-            if (Path(dirpath) / ".git").exists():
-                repo = Path(dirpath)
-                add(repo)
-                for extra in _linked_checkouts(repo):
-                    try:
-                        extra.relative_to(root)
-                    except ValueError:
-                        continue
-                    add(extra)
+            repo = Path(dirpath)
+            kind = _git_kind(repo)
+            if kind in ("dir", "file", "foreign"):
+                if kind != "foreign" and _git_accepted(repo):
+                    if kind == "file":
+                        add_worktree(repo)
+                    else:
+                        add(repo)
+                        for extra in _linked_checkouts(repo):
+                            try:
+                                extra.relative_to(root)
+                            except ValueError:
+                                continue
+                            if _git_accepted(extra):
+                                add_worktree(extra)
                 dirnames[:] = []
     found.sort(key=lambda p: str(p).lower())
     return found
@@ -494,9 +722,18 @@ def _git_log_args(since: str) -> List[str]:
         "log",
         "--branches",
         "--since", since,
+        "-n", str(_GIT_LOG_CAP + 1),
         "--pretty=format:%H%x09%ae%x09%ad%x09%s",
         "--date=format-local:%Y-%m-%d %H:%M:%S",
     ]
+
+
+def _cap_git_log(stdout: str) -> str:
+    lines = [line for line in stdout.splitlines() if line]
+    if len(lines) <= _GIT_LOG_CAP:
+        return stdout
+    _note_limit("git")
+    return "\n".join(lines[:_GIT_LOG_CAP]) + "\n"
 
 
 def _parse_git_log(text: str, repo: Path, emails: List[str], pattern: str) -> List[Dict[str, Any]]:
@@ -605,7 +842,11 @@ def file_events(repo: Path, since_ts: float) -> List[Dict[str, Any]]:
     code, stdout, failure = _git_run(repo, ["ls-files", "-oc", "--exclude-standard", "-z"], timeout=20)
     if g.process_failed(code, failure):
         return []
-    return _parse_file_listing(stdout, repo, since_ts)
+    listed = _parse_file_listing(stdout, repo, since_ts)
+    if len(listed) > _FILE_EVENT_CAP:
+        _note_limit("files")
+        return listed[:_FILE_EVENT_CAP]
+    return listed
 
 
 def file_events_dir(
@@ -642,7 +883,7 @@ def file_events_dir(
             dirnames[:] = []
             continue
         dirnames[:] = [d for d in dirnames if d not in SKIP_DIR_NAMES]
-        if (current / ".git").exists() and current != root:
+        if _git_kind(current) in ("dir", "file", "foreign") and current != root:
             dirnames[:] = []
             continue
         for name in filenames:
@@ -672,6 +913,10 @@ def file_events_dir(
                 "path": rel,
                 "mtime": st.st_mtime,
             })
+            if len(events) >= _FILE_EVENT_CAP:
+                _note_limit("files")
+                note(str(current))
+                return events
     return events
 
 
@@ -733,6 +978,46 @@ def agent_events(state: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], Dict[str,
     return events, now_counts, today
 
 
+def _ledger_body(text: str, truncated: bool) -> str:
+    if not truncated:
+        return text
+    newline = text.find("\n")
+    if newline < 0:
+        return ""
+    return text[newline + 1:]
+
+
+def _ledger_events(text: Optional[str], truncated: bool, start: Optional[date] = None) -> List[Dict[str, Any]]:
+    if text is None:
+        return []
+    if truncated:
+        _note_limit("ledger")
+    start_iso = start.isoformat() if start is not None else ""
+    events: List[Dict[str, Any]] = []
+    for line in _ledger_body(text, truncated).splitlines():
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(event, dict):
+            continue
+        if start_iso:
+            day = event.get("day")
+            if not isinstance(day, str) or day < start_iso:
+                continue
+        events.append(event)
+    return events
+
+
+def _trim_ledger_if_needed() -> None:
+    text, truncated = _read_capped(LEDGER_PATH, _LEDGER_BYTE_CAP, tail=True)
+    if text is None or not truncated:
+        return
+    body, _capped = g.cap_ledger_text(_ledger_body(text, True), _LEDGER_BYTE_CAP)
+    _note_limit("ledger")
+    atomic_replace(LEDGER_PATH, body)
+
+
 def append_ledger(events: List[Dict[str, Any]]) -> None:
     if not events:
         return
@@ -750,47 +1035,17 @@ def append_ledger(events: List[Dict[str, Any]]) -> None:
         _write_all(fd, payload.encode("utf-8"))
     finally:
         os.close(fd)
+    _trim_ledger_if_needed()
 
 
 def load_ledger() -> List[Dict[str, Any]]:
-    if not LEDGER_PATH.is_file():
-        return []
-    try:
-        lines = LEDGER_PATH.read_text(encoding="utf-8").splitlines()
-    except OSError:
-        return []
-    events: List[Dict[str, Any]] = []
-    for line in lines:
-        try:
-            event = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if isinstance(event, dict):
-            events.append(event)
-    return events
+    text, truncated = _read_capped(LEDGER_PATH, _LEDGER_BYTE_CAP, tail=True)
+    return _ledger_events(text, truncated)
 
 
 def load_ledger_events(start: date) -> List[Dict[str, Any]]:
-    if not LEDGER_PATH.is_file():
-        return []
-    start_iso = start.isoformat()
-    try:
-        lines = LEDGER_PATH.read_text(encoding="utf-8").splitlines()
-    except OSError:
-        return []
-    events: List[Dict[str, Any]] = []
-    for line in lines:
-        try:
-            event = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if not isinstance(event, dict):
-            continue
-        day = event.get("day")
-        if not isinstance(day, str) or day < start_iso:
-            continue
-        events.append(event)
-    return events
+    text, truncated = _read_capped(LEDGER_PATH, _LEDGER_BYTE_CAP, tail=True)
+    return _ledger_events(text, truncated, start)
 
 
 def _timer_state(query: str, word: str) -> bool:
@@ -841,17 +1096,21 @@ def _emails_for_repo(
     repo: Path,
     settings: Optional[Dict[str, Any]] = None,
 ) -> List[str]:
+    del global_email
     if isinstance(settings, dict):
         override = _repo_email_override(settings, repo)
         if override is not None:
             return override
-    local = _git_config(repo, "user.email")
-    if not configured:
-        return [local] if local else []
-    lowered = {item.lower() for item in configured}
-    if global_email and lowered == {global_email.lower()} and local and local.lower() not in lowered:
-        return [*configured, local]
     return list(configured)
+
+
+def _email_gap(repo: Path, emails: List[str], settings: Optional[Dict[str, Any]]) -> bool:
+    if isinstance(settings, dict) and _repo_email_override(settings, repo) is not None:
+        return False
+    local = _git_config(repo, "user.email").strip()
+    if not local:
+        return False
+    return local.lower() not in {item.lower() for item in emails}
 
 
 def _file_probe(settings: Dict[str, Any], repos: List[Path], state: g.ScanState, midnight: float) -> g.Probe:
@@ -865,7 +1124,15 @@ def _file_probe(settings: Dict[str, Any], repos: List[Path], state: g.ScanState,
         if g.process_failed(code, failure):
             parts.append(g.ProbeFailed(events=(), paths=(repo_label(repo),)))
         else:
-            parts.append(g.ProbeOk(events=tuple(_parse_file_listing(stdout, repo, since_ts))))
+            listed = _parse_file_listing(stdout, repo, since_ts)
+            if len(listed) > _FILE_EVENT_CAP:
+                _note_limit("files")
+                parts.append(g.ProbeFailed(
+                    events=tuple(listed[:_FILE_EVENT_CAP]),
+                    paths=(repo_label(repo),),
+                ))
+            else:
+                parts.append(g.ProbeOk(events=tuple(listed)))
     repo_keys = {str(repo.resolve()) for repo in repos}
     for raw in settings.get("roots") or []:
         if not g.validate_root(raw):
@@ -893,6 +1160,7 @@ def _file_probe(settings: Dict[str, Any], repos: List[Path], state: g.ScanState,
 
 
 def _git_probe(settings: Dict[str, Any], repos: List[Path], today: date) -> g.Probe:
+    _email_gaps.clear()
     if not settings.get("sources", {}).get("git", True):
         return g.ProbeOff()
     active = _active_repos(repos, settings.get("excludeRepos") or [])
@@ -908,6 +1176,10 @@ def _git_probe(settings: Dict[str, Any], repos: List[Path], today: date) -> g.Pr
     seen_hash: Set[str] = set()
     for repo in active:
         emails = _emails_for_repo(configured, global_email, repo, settings)
+        if _email_gap(repo, emails, settings):
+            label = repo_label(repo)
+            if label not in _email_gaps:
+                _email_gaps.append(label)
         if not emails:
             continue
         saw_email = True
@@ -915,7 +1187,7 @@ def _git_probe(settings: Dict[str, Any], repos: List[Path], today: date) -> g.Pr
         if g.process_failed(code, failure):
             ok = False
             continue
-        for event in _parse_git_log(stdout, repo, emails, pattern):
+        for event in _parse_git_log(_cap_git_log(stdout), repo, emails, pattern):
             digest = event.get("hash")
             if isinstance(digest, str) and digest:
                 if digest in seen_hash:
@@ -1164,19 +1436,28 @@ def _journal_scan_runs(since: float | None) -> List[float]:
 
 
 def _compact_ledger(today: date) -> None:
-    if not LEDGER_PATH.is_file():
+    text, truncated = _read_capped(LEDGER_PATH, _LEDGER_BYTE_CAP, tail=True)
+    if text is None:
         return
-    try:
-        text = LEDGER_PATH.read_text(encoding="utf-8")
-    except OSError:
-        return
-    body = g.compact_ledger_text(text, g.ledger_keep_start(today))
-    if body == text:
+    body = g.compact_ledger_text(_ledger_body(text, truncated), g.ledger_keep_start(today))
+    body, capped = g.cap_ledger_text(body, _LEDGER_BYTE_CAP)
+    if truncated or capped:
+        _note_limit("ledger")
+    if not truncated and not capped and body == text:
         return
     atomic_replace(LEDGER_PATH, body)
 
 
+def _annotate_snapshot(snap: Dict[str, Any], *, email_gaps: bool) -> None:
+    if _scan_limits:
+        snap["limits"] = sorted(_scan_limits)
+    if email_gaps:
+        g.attach_email_hints(snap.get("activity") or {}, _email_gaps)
+
+
 def scan() -> Dict[str, Any]:
+    _scan_limits.clear()
+    _email_gaps.clear()
     tighten_state_files()
     settings = load_settings()
     if not SETTINGS_PATH.is_file():
@@ -1208,6 +1489,7 @@ def scan() -> Dict[str, Any]:
     snap = build_heatmap(settings, plan.state, repos, ledger + kept, moves, load_notes())
     exclude = settings.get("excludeRepos") or []
     g.attach_left_off(snap.get("activity") or {}, _worktrees(repos, exclude))
+    _annotate_snapshot(snap, email_gaps=True)
     atomic_replace(HEATMAP_PATH, json.dumps(snap) + "\n")
     return snap
 
@@ -1368,6 +1650,7 @@ def _refresh_heatmap_from_ledger(settings: Dict[str, Any]) -> None:
     snap = build_heatmap(settings, state, repos, load_ledger(), None, load_notes())
     exclude = settings.get("excludeRepos") or []
     g.attach_left_off(snap.get("activity") or {}, _worktrees(repos, exclude if isinstance(exclude, list) else []))
+    _annotate_snapshot(snap, email_gaps=False)
     atomic_replace(HEATMAP_PATH, json.dumps(snap) + "\n")
 
 
@@ -1382,14 +1665,24 @@ def cmd_forget(raw: str) -> int:
         if target is None:
             print("That path is outside the watched folders.", file=sys.stderr)
             return 1
-        if not LEDGER_PATH.is_file():
+        try:
+            st = LEDGER_PATH.lstat()
+        except FileNotFoundError:
             print("ok 0")
             return 0
-        try:
-            text = LEDGER_PATH.read_text(encoding="utf-8")
         except OSError:
             print("Could not read the ledger.", file=sys.stderr)
             return 1
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            print("Could not read the ledger.", file=sys.stderr)
+            return 1
+        text, truncated = _read_capped(LEDGER_PATH, _LEDGER_BYTE_CAP, tail=True)
+        if text is None:
+            print("Could not read the ledger.", file=sys.stderr)
+            return 1
+        if truncated:
+            _note_limit("ledger")
+            text = _ledger_body(text, True)
         body, removed = g.forget_ledger_text(text, target, home)
         atomic_replace(LEDGER_PATH, body)
         _refresh_heatmap_from_ledger(settings)
@@ -1542,10 +1835,14 @@ def _systemctl_user(*args: str) -> bool:
     return result.returncode == 0
 
 
+def _systemd_quote(text: str) -> str:
+    return '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
 def _service_root() -> str:
-    """Plugin path written into the user unit. Control characters and % would change the unit."""
+    """Plugin path written into the user unit. Control characters, %, and whitespace would change the unit."""
     text = str(PLUGIN_ROOT)
-    if not text or any(ord(ch) < 32 or ch == "%" for ch in text):
+    if not text or any(ord(ch) < 32 or ch == "%" or ch.isspace() for ch in text):
         return ""
     return text
 
@@ -1557,8 +1854,13 @@ def install_timer(dest: Optional[Path] = None, run_systemctl: bool = True) -> in
         print("unsafe-plugin-path")
         return 1
     dest_dir = Path(dest) if dest is not None else _default_user_unit_dir()
-    _mkdir_mode(dest_dir, 0o755)
+    try:
+        _mkdir_mode(dest_dir, 0o755, refuse_symlinks=True)
+    except OSError:
+        print("unsafe-unit-dir")
+        return 1
     prepared: List[Tuple[str, str]] = []
+    quoted_scan = _systemd_quote(root_text + "/bin/garden-scan")
     for name in UNIT_FILES:
         body = src / name
         if not body.is_file():
@@ -1566,7 +1868,10 @@ def install_timer(dest: Optional[Path] = None, run_systemctl: bool = True) -> in
             return 1
         text = body.read_text(encoding="utf-8")
         if name == "garden-scan.service":
-            text = text.replace("%h/.config/omarchy/plugins/bjcatar.garden", root_text)
+            text = text.replace(
+                "%h/.config/omarchy/plugins/bjcatar.garden/bin/garden-scan",
+                quoted_scan,
+            )
         prepared.append((name, text))
     staged: List[Tuple[Path, Path]] = []
     try:

@@ -517,6 +517,8 @@ Panel {
       line = "No successful scan yet. Timer enabled."
     else
       line = "No successful scan yet. Timer off."
+    if (root.snapshot.limits && root.snapshot.limits.length > 0)
+      line = line + " Some history was left out."
     var age = root.scanAgeText()
     return age ? line + " " + age : line
   }
@@ -1308,6 +1310,16 @@ Panel {
                   font.pixelSize: Style.font.caption
                   wrapMode: Text.WordWrap
                 }
+                Text {
+                  visible: (projectRow.modelData.emailHint || "") !== ""
+                  width: parent.width
+                  textFormat: Text.PlainText
+                  text: projectRow.modelData.emailHint || ""
+                  color: root.dim
+                  font.family: root.contentFontFamily
+                  font.pixelSize: Style.font.caption
+                  wrapMode: Text.WordWrap
+                }
                 Column {
                   width: parent.width
                   visible: root.selectedProject === projectRow.modelData.name
@@ -1492,6 +1504,12 @@ Panel {
                                 visible: parent.containsMouse && modelData.inRange
                                 text: modelData.hover || "not monitored yet"
                                 fontFamily: root.contentFontFamily
+                                contentItem: Text {
+                                  text: modelData.hover || "not monitored yet"
+                                  textFormat: Text.PlainText
+                                  font.family: root.contentFontFamily
+                                  wrapMode: Text.WordWrap
+                                }
                               }
                             }
                           }
