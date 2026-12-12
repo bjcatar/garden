@@ -83,6 +83,30 @@ class InstallTimerTests(unittest.TestCase):
         finally:
             os.umask(previous)
 
+    def test_timer_enabled_requires_the_unit_to_be_active(self):
+        answers = {
+            "is-enabled": (0, "enabled\n"),
+            "is-active": (3, "inactive\n"),
+        }
+
+        def run(cmd, **kwargs):
+            code, out = answers[cmd[2]]
+
+            class Result:
+                returncode = code
+                stdout = out
+
+            return Result()
+
+        orig = scan.subprocess.run
+        scan.subprocess.run = run
+        try:
+            self.assertFalse(scan.timer_enabled())
+            answers["is-active"] = (0, "active\n")
+            self.assertTrue(scan.timer_enabled())
+        finally:
+            scan.subprocess.run = orig
+
     def test_uninstall_reports_systemctl_failure(self):
         orig = scan._systemctl_user
         scan._systemctl_user = lambda *args: False

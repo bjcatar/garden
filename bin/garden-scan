@@ -791,15 +791,19 @@ def load_ledger_events(start: date) -> List[Dict[str, Any]]:
     return events
 
 
-def timer_enabled() -> bool:
+def _timer_state(query: str, word: str) -> bool:
     try:
         result = subprocess.run(
-            ["systemctl", "--user", "is-enabled", "garden-scan.timer"],
+            ["systemctl", "--user", query, "garden-scan.timer"],
             capture_output=True, text=True, timeout=8, check=False,
         )
     except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
         return False
-    return result.returncode == 0 and "enabled" in (result.stdout or "")
+    return result.returncode == 0 and word in (result.stdout or "")
+
+
+def timer_enabled() -> bool:
+    return _timer_state("is-enabled", "enabled") and _timer_state("is-active", "active")
 
 
 def _active_repos(repos: List[Path], exclude: List[str]) -> List[Path]:
