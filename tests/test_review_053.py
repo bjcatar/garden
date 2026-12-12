@@ -64,6 +64,13 @@ class NonUtf8ListingTests(unittest.TestCase):
             self.assertFalse(any(event.get("repo") == scan.repo_label(bad) for event in probe.events))
 
 
+class DocTests(unittest.TestCase):
+    def test_the_readme_says_a_saved_week_note_is_exported(self):
+        readme = (ROOT / "README.md").read_text(encoding="utf-8")
+        self.assertIn("Copy and the week export include that saved note.", readme)
+        self.assertNotIn("blank Note section to fill in after you paste", readme)
+
+
 class ClipboardTests(unittest.TestCase):
     def test_copy_waits_for_the_clipboard_exit_code(self):
         panel = (ROOT / "Panel.qml").read_text(encoding="utf-8")
