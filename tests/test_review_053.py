@@ -60,3 +60,24 @@ class NonUtf8ListingTests(unittest.TestCase):
             self.assertNotIn(scan.repo_label(good), probe.paths)
             self.assertTrue(any(event.get("path") == "ok.py" for event in probe.events))
             self.assertFalse(any(event.get("repo") == scan.repo_label(bad) for event in probe.events))
+
+
+class ShortWriteTests(unittest.TestCase):
+    def test_a_short_os_write_is_finished(self):
+        real = scan.os.write
+
+        def short(fd, data):
+            return real(fd, bytes(data[:1]))
+
+        scan.os.write = short
+        try:
+            with tempfile.TemporaryDirectory() as raw:
+                path = Path(raw) / "out"
+                fd = os.open(str(path), os.O_CREAT | os.O_WRONLY, 0o600)
+                try:
+                    scan._write_all(fd, b"abcdef")
+                finally:
+                    os.close(fd)
+                self.assertEqual(path.read_bytes(), b"abcdef")
+        finally:
+            scan.os.write = real

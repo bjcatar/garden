@@ -203,6 +203,15 @@ def tighten_state_files() -> None:
         _chmod_private_file(path)
 
 
+def _write_all(fd: int, payload: bytes) -> None:
+    view = memoryview(payload)
+    while view:
+        written = os.write(fd, view)
+        if written <= 0:
+            raise OSError("short write")
+        view = view[written:]
+
+
 def _write_private(path: Path, text: str, mode: int) -> None:
     fd = _open_nofollow(
         path,
@@ -211,7 +220,7 @@ def _write_private(path: Path, text: str, mode: int) -> None:
     )
     try:
         os.fchmod(fd, mode)
-        os.write(fd, text.encode("utf-8"))
+        _write_all(fd, text.encode("utf-8"))
     finally:
         os.close(fd)
 
@@ -723,7 +732,7 @@ def append_ledger(events: List[Dict[str, Any]]) -> None:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             raise OSError("ledger is not a regular file")
         os.fchmod(fd, 0o600)
-        os.write(fd, payload.encode("utf-8"))
+        _write_all(fd, payload.encode("utf-8"))
     finally:
         os.close(fd)
 
