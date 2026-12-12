@@ -1146,6 +1146,23 @@ def build_heatmap(
     }
 
 
+def _journal_scan_runs(since: float | None) -> List[float]:
+    """Successful garden-scan.service finishes. Empty when the journal is unavailable."""
+    command = [
+        "journalctl", "--user", "-u", "garden-scan.service",
+        "-o", "short-unix", "--no-pager",
+    ]
+    if since is not None:
+        command.extend(["--since", datetime.fromtimestamp(since).strftime("%Y-%m-%d %H:%M:%S")])
+    try:
+        result = subprocess.run(command, capture_output=True, timeout=20, check=False)
+    except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
+        return []
+    if result.returncode != 0 or not result.stdout:
+        return []
+    return list(g.parse_journal_runs(result.stdout.decode("utf-8", errors="replace")))
+
+
 def _compact_ledger(today: date) -> None:
     if not LEDGER_PATH.is_file():
         return
@@ -1165,7 +1182,11 @@ def scan() -> Dict[str, Any]:
     if not SETTINGS_PATH.is_file():
         save_settings(settings)
     raw_state = load_state()
-    state = g.parse_scan_state(raw_state)
+    runs = None
+    if g.stored_window_needs_journal(raw_state):
+        found = _journal_scan_runs(g.journal_since(raw_state))
+        runs = found or None
+    state = g.parse_scan_state(raw_state, runs)
     now = time.time()
     today = date.today()
     _compact_ledger(today)

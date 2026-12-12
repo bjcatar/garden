@@ -306,3 +306,68 @@ class ShortWriteTests(unittest.TestCase):
                 self.assertEqual(path.read_bytes(), b"abcdef")
         finally:
             scan.os.write = real
+
+
+class StoredWindowTests(unittest.TestCase):
+    def test_a_wide_window_does_not_call_the_unscanned_gap_sampled(self):
+        start = datetime(2026, 10, 24, 16, 30)
+        end = datetime(2026, 12, 12, 11, 16)
+        last_before = datetime(2026, 12, 10, 7, 49)
+        resume = datetime(2026, 12, 12, 11, 11)
+        runs = []
+        stamp = start
+        while stamp <= last_before:
+            runs.append(stamp.timestamp())
+            stamp += timedelta(minutes=15)
+        runs.append(resume.timestamp())
+        raw = {
+            "firstSampleAt": start.timestamp(),
+            "fileCursor": end.timestamp(),
+            "fileWindows": [[start.timestamp(), end.timestamp()]],
+            "scanRuns": runs,
+        }
+        state = g.parse_scan_state(raw)
+        again = g.parse_scan_state(state.to_json())
+        self.assertEqual(again.file_windows, state.file_windows)
+        days = g.cover_days([], state, date(2026, 10, 24), date(2026, 12, 12))
+        for iso in ("2026-12-10", "2026-12-11"):
+            day = days[iso]
+            self.assertNotEqual(day.coverage, "sampled", day.label)
+            self.assertNotEqual(day.paint, "blank", day.label)
+        self.assertEqual(days["2026-12-09"].coverage, "sampled")
+        self.assertEqual(days["2026-12-09"].paint, "blank")
+        capped = g.parse_scan_state({
+            "firstSampleAt": start.timestamp(),
+            "fileCursor": end.timestamp(),
+            "fileWindows": [[start.timestamp(), end.timestamp()]],
+        })
+        quiet = g.cover_days([], capped, date(2026, 12, 9), date(2026, 12, 12))
+        self.assertNotEqual(quiet["2026-12-10"].coverage, "sampled")
+        self.assertNotEqual(quiet["2026-12-11"].coverage, "sampled")
+        self.assertNotEqual(quiet["2026-12-10"].paint, "blank")
+        self.assertNotEqual(quiet["2026-12-11"].paint, "blank")
+        self.assertEqual(g.parse_scan_state(capped.to_json()).file_windows, capped.file_windows)
+
+    def test_a_finished_journal_line_is_a_scan_run(self):
+        finished = int(datetime(2026, 12, 10, 7, 49).timestamp() * 1_000_000)
+        missed = int(datetime(2026, 12, 11, 1, 0).timestamp() * 1_000_000)
+        text = "\n".join((
+            json.dumps({
+                "__REALTIME_TIMESTAMP": str(finished),
+                "MESSAGE": "Finished Garden activity scan (local coding heatmap).",
+            }),
+            json.dumps({
+                "__REALTIME_TIMESTAMP": str(missed),
+                "MESSAGE": "Failed to start Garden activity scan (local coding heatmap).",
+            }),
+            "not json",
+        ))
+        self.assertEqual(
+            g.parse_journal_runs(text),
+            (datetime(2026, 12, 10, 7, 49).timestamp(),),
+        )
+        short = f"{int(datetime(2026, 12, 12, 11, 11).timestamp())} host systemd[1]: Finished Garden activity scan (local coding heatmap)."
+        self.assertEqual(
+            g.parse_journal_runs(short),
+            (float(int(datetime(2026, 12, 12, 11, 11).timestamp())),),
+        )

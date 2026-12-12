@@ -461,9 +461,20 @@ class TrustSurfaceTests(unittest.TestCase):
         days = g.cover_days([], state, start, end)
         self.assertEqual(days["2026-10-18"].coverage, "unknown")
         self.assertEqual(days["2026-10-18"].paint, "dim")
-        self.assertEqual(days["2026-10-20"].coverage, "sampled")
+        self.assertEqual(days["2026-10-20"].coverage, "recovered")
         self.assertEqual(days["2026-10-20"].observed_slots, 0)
-        self.assertEqual(days["2026-10-20"].paint, "blank")
+        self.assertNotEqual(days["2026-10-20"].paint, "blank")
+        same_day = g.parse_scan_state({
+            "firstSampleAt": datetime(2026, 10, 20, 9, 0).timestamp(),
+            "fileWindows": [[
+                datetime(2026, 10, 20, 9, 0).timestamp(),
+                datetime(2026, 10, 20, 12, 0).timestamp(),
+            ]],
+        })
+        quiet = g.cover_days([], same_day, start, end)["2026-10-20"]
+        self.assertEqual(quiet.coverage, "sampled")
+        self.assertEqual(quiet.observed_slots, 0)
+        self.assertEqual(quiet.paint, "blank")
         self.assertIn("had no file change", g.YEAR_SQUARE_NOTE)
         self.assertIn("Dim days were not sampled.", g.YEAR_SQUARE_NOTE)
 
