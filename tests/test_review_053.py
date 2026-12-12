@@ -64,6 +64,29 @@ class NonUtf8ListingTests(unittest.TestCase):
             self.assertFalse(any(event.get("repo") == scan.repo_label(bad) for event in probe.events))
 
 
+class EarlierWeekTests(unittest.TestCase):
+    def test_earlier_weeks_parse_each_event_once(self):
+        events = [
+            {"type": "file", "day": "2026-06-02", "slot": 10, "repo": "garden", "path": "a.py"},
+            {"type": "file", "day": "2026-10-24", "slot": 12, "repo": "garden", "path": "b.py"},
+        ]
+        calls = {"n": 0}
+        original = g._parse_event
+
+        def counted(raw):
+            calls["n"] += 1
+            return original(raw)
+
+        g._parse_event = counted
+        try:
+            found = g.earlier_weeks(events, date(2026, 10, 24))
+        finally:
+            g._parse_event = original
+        self.assertEqual(calls["n"], len(events))
+        direct = g.summarize_activity(events, date(2026, 10, 24), week_of=date(2026, 6, 2))["week"]
+        self.assertEqual(found["2026-06-01"]["markdown"], direct["markdown"])
+
+
 class WeekCoverageTests(unittest.TestCase):
     def test_the_summary_and_markdown_count_coverage(self):
         events = [{"type": "file", "day": "2026-10-24", "slot": 10, "repo": "garden", "path": "a.py"}]

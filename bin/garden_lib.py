@@ -1035,11 +1035,28 @@ def shown_week_start(today: date, anchor: Optional[date] = None) -> date:
     return _monday_on_or_before(chosen)
 
 
+def _activity_rows(
+    events: Optional[Iterable[Any]],
+    today: date,
+    coverage: Optional[Dict[str, str]],
+) -> List[tuple]:
+    rows: List[tuple] = []
+    for raw in events or []:
+        parsed = _parse_event(raw)
+        if parsed is None or parsed[0] > today:
+            continue
+        if isinstance(coverage, dict) and coverage.get(parsed[0].isoformat()) == "unknown":
+            continue
+        rows.append(parsed)
+    return rows
+
+
 def summarize_activity(
     events: Optional[Iterable[Any]],
     today: date,
     coverage: Optional[Dict[str, str]] = None,
     week_of: Optional[date] = None,
+    parsed_rows: Optional[Sequence[tuple]] = None,
 ) -> Dict[str, Any]:
     """This week and projects from ledger events.
 
@@ -1052,14 +1069,7 @@ def summarize_activity(
     week_start = shown_week_start(today, week_of)
     week_end = week_start + timedelta(days=6)
     week_limit = min(week_end, today)
-    rows: List[tuple] = []
-    for raw in events or []:
-        parsed = _parse_event(raw)
-        if parsed is None or parsed[0] > today:
-            continue
-        if isinstance(coverage, dict) and coverage.get(parsed[0].isoformat()) == "unknown":
-            continue
-        rows.append(parsed)
+    rows = list(parsed_rows) if parsed_rows is not None else _activity_rows(events, today, coverage)
 
     by_repo: Dict[str, List[tuple]] = {}
     for row in rows:
@@ -1234,9 +1244,10 @@ def earlier_weeks(
     """Week reports before the current week, keyed by Monday, within the year window."""
     current = shown_week_start(today)
     cursor = _monday_on_or_before(today - timedelta(days=364))
+    rows = _activity_rows(events, today, coverage)
     found: Dict[str, Dict[str, Any]] = {}
     while cursor < current:
-        week = summarize_activity(events, today, coverage, week_of=cursor)["week"]
+        week = summarize_activity(None, today, coverage, week_of=cursor, parsed_rows=rows)["week"]
         found[week["start"]] = week
         cursor += timedelta(days=7)
     return found
