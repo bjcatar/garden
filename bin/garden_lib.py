@@ -1343,6 +1343,10 @@ def heatmap_is_fresh(
     age = (now - generated).total_seconds()
     if age < -60:
         return False
+    if generated.date() != now.date():
+        return False
+    if shown_week_start(generated.date()) != shown_week_start(now.date()):
+        return False
     return age <= fresh_seconds
 
 
