@@ -86,7 +86,7 @@ Agent counters do not light a square. Settings can mark a half-hour when an agen
 |---|---|
 | `~/.local/state/omarchy/garden/heatmap.json` | Derived calendar (widget reads this) |
 | `~/.local/state/omarchy/garden/settings.json` | Roots, mutes, emails |
-| `~/.local/state/omarchy/garden/ledger.jsonl` | File, git, and agent events |
+| `~/.local/state/omarchy/garden/ledger.jsonl` | File, git, and agent events. A scan keeps 365 days and drops older lines. |
 | `~/.local/state/omarchy/garden/state.json` | File-walk windows and the last scan |
 | `~/.local/state/omarchy/garden/notes.json` | Week and day notes you save from the panel |
 | `~/.local/state/omarchy/garden/this-week.md` | Week note from `garden-scan --write-week` |

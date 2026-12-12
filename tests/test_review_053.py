@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import importlib.machinery
 import importlib.util
+import json
 import os
 import subprocess
 import sys
@@ -62,6 +63,25 @@ class NonUtf8ListingTests(unittest.TestCase):
             self.assertNotIn(scan.repo_label(good), probe.paths)
             self.assertTrue(any(event.get("path") == "ok.py" for event in probe.events))
             self.assertFalse(any(event.get("repo") == scan.repo_label(bad) for event in probe.events))
+
+
+class LedgerCompactTests(unittest.TestCase):
+    def test_compaction_drops_events_older_than_365_days_and_stays_put(self):
+        today = date(2026, 10, 24)
+        start = g.ledger_keep_start(today)
+        self.assertEqual((today - start).days, 364)
+        old = {"type": "file", "day": (start - timedelta(days=1)).isoformat(), "slot": 1, "repo": "garden", "path": "a.py"}
+        edge = {"type": "file", "day": start.isoformat(), "slot": 2, "repo": "garden", "path": "b.py"}
+        text = json.dumps(old) + "\n{nope\n" + json.dumps(edge) + "\n"
+        body = g.compact_ledger_text(text, start)
+        self.assertNotIn(old["day"], body)
+        self.assertIn(edge["day"], body)
+        self.assertIn("{nope", body)
+        self.assertEqual(g.compact_ledger_text(body, start), body)
+        source = (ROOT / "bin" / "garden-scan").read_text(encoding="utf-8")
+        scan_body = source.split("def scan()", 1)[1].split("def with_lock", 1)[0]
+        self.assertLess(scan_body.find("_compact_ledger(today)"), scan_body.find("load_ledger()"))
+        self.assertIn("keeps 365 days", (ROOT / "README.md").read_text(encoding="utf-8"))
 
 
 class EarlierWeekTests(unittest.TestCase):

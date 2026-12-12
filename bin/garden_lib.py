@@ -672,6 +672,35 @@ def retain_events(events: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
     return list(events)
 
 
+LEDGER_KEEP_DAYS = 365
+
+
+def ledger_keep_start(today: date) -> date:
+    """First local day kept in the ledger. The span through today is 365 days."""
+    if isinstance(today, datetime) or not isinstance(today, date):
+        raise TypeError("today must be a date")
+    return today - timedelta(days=LEDGER_KEEP_DAYS - 1)
+
+
+def compact_ledger_text(text: str, cutoff: date) -> str:
+    """Drop events before cutoff. Malformed lines stay. A second call returns the same text."""
+    cutoff_iso = cutoff.isoformat()
+    kept: List[str] = []
+    for line in (text or "").splitlines():
+        if not line.strip():
+            continue
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            kept.append(line)
+            continue
+        day = event.get("day") if isinstance(event, dict) else None
+        if isinstance(day, str) and day < cutoff_iso:
+            continue
+        kept.append(line)
+    return ("\n".join(kept) + "\n") if kept else ""
+
+
 def reflog_action(subject: str) -> str:
     text = (subject or "").strip()
     if not text:

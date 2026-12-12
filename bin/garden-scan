@@ -1131,6 +1131,19 @@ def build_heatmap(
     }
 
 
+def _compact_ledger(today: date) -> None:
+    if not LEDGER_PATH.is_file():
+        return
+    try:
+        text = LEDGER_PATH.read_text(encoding="utf-8")
+    except OSError:
+        return
+    body = g.compact_ledger_text(text, g.ledger_keep_start(today))
+    if body == text:
+        return
+    atomic_replace(LEDGER_PATH, body)
+
+
 def scan() -> Dict[str, Any]:
     tighten_state_files()
     settings = load_settings()
@@ -1140,6 +1153,7 @@ def scan() -> Dict[str, Any]:
     state = g.parse_scan_state(raw_state)
     now = time.time()
     today = date.today()
+    _compact_ledger(today)
     midnight = datetime.combine(today, datetime.min.time()).timestamp()
     repos = discover_repos(settings.get("roots") or [])
     moves = _reflog_marks(settings, repos)

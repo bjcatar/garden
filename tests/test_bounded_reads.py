@@ -51,6 +51,8 @@ _OWNED_READERS = frozenset({
     "append_ledger",
     "load_ledger",
     "load_ledger_events",
+    # Rewrites ledger.jsonl down to the 365-day cutoff. Not a watched folder.
+    "_compact_ledger",
     "cmd_forget.run",
     # scan.lock
     "with_lock",
