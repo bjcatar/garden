@@ -986,31 +986,44 @@ def _worktree_status(repo: Path) -> Optional[Tuple[str, int]]:
     return branch, dirty
 
 
+def _checkout_activity(repo: Path) -> float:
+    code, stdout, failure = _git_run(repo, ["log", "-1", "--format=%ct"], timeout=4)
+    if g.process_failed(code, failure):
+        return 0.0
+    try:
+        return float(stdout.strip() or 0)
+    except ValueError:
+        return 0.0
+
+
 def _project_checkouts(repos: List[Path]) -> List[Path]:
-    chosen: Dict[str, Path] = {}
+    chosen: Dict[str, Tuple[float, Path]] = {}
     order: List[str] = []
     for path in repos:
         label = repo_label(path)
+        activity = _checkout_activity(path)
         previous = chosen.get(label)
         if previous is None:
-            chosen[label] = path
+            chosen[label] = (activity, path)
             order.append(label)
             continue
-        if linked_gitdir(previous) is not None and linked_gitdir(path) is None:
-            chosen[label] = path
-    return [chosen[label] for label in order]
+        if activity > previous[0]:
+            chosen[label] = (activity, path)
+    return [chosen[label][1] for label in order]
 
 
 def _worktrees(repos: List[Path], exclude: List[str]) -> Dict[str, Tuple[str, int]]:
-    found: Dict[str, Tuple[str, int]] = {}
+    found: Dict[str, Tuple[float, Tuple[str, int]]] = {}
     for repo in _active_repos(repos, exclude):
         status = _worktree_status(repo)
         if status is None:
             continue
         label = repo_label(repo)
-        if label not in found or linked_gitdir(repo) is None:
-            found[label] = status
-    return found
+        activity = _checkout_activity(repo)
+        previous = found.get(label)
+        if previous is None or activity > previous[0]:
+            found[label] = (activity, status)
+    return {label: item[1] for label, item in found.items()}
 
 
 def _reflog_marks(settings: Dict[str, Any], repos: List[Path]) -> Dict[tuple, str]:

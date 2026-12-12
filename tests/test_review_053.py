@@ -65,6 +65,28 @@ class NonUtf8ListingTests(unittest.TestCase):
             self.assertFalse(any(event.get("repo") == scan.repo_label(bad) for event in probe.events))
 
 
+class CheckoutChoiceTests(unittest.TestCase):
+    def test_branch_and_dirty_follow_the_most_recent_checkout(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            main = root / "main"
+            linked = root / "linked"
+            main.mkdir()
+            linked.mkdir()
+            originals = (scan.repo_label, scan._worktree_status, scan._checkout_activity)
+            scan.repo_label = lambda path: "demo"
+            scan._worktree_status = lambda path: ("main", 0) if path == main else ("feature", 3)
+            scan._checkout_activity = lambda path: 5.0
+            try:
+                self.assertEqual(scan._project_checkouts([main, linked]), [main])
+                self.assertEqual(scan._worktrees([main, linked], []), {"demo": ("main", 0)})
+                scan._checkout_activity = lambda path: 10.0 if path == linked else 1.0
+                self.assertEqual(scan._project_checkouts([main, linked]), [linked])
+                self.assertEqual(scan._worktrees([main, linked], []), {"demo": ("feature", 3)})
+            finally:
+                scan.repo_label, scan._worktree_status, scan._checkout_activity = originals
+
+
 class MtimeTieTests(unittest.TestCase):
     def test_the_later_mtime_names_the_project_when_the_slot_matches(self):
         events = [
