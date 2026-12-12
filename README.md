@@ -74,6 +74,8 @@ Default watch: `~/Projects`. Open **Settings** on the panel to add or remove a f
 
 **Sampled half-hours.** The headline counts half-hours with a file change on this PC. Git-only history lights pale tiles and adds nothing to the headline. Settings shows the last successful file walk, and whether the timer unit is enabled.
 
+A slot is a wall-clock half-hour. When daylight saving time repeats an hour, both occurrences share that slot and the events merge. The skipped hour in spring has no slot.
+
 This week names the latest file in a run by its path. Projects name that path on the latest file save. A path is not an agent.
 
 Agent counters do not light a square. Settings can mark a half-hour when an agent counter moved. That marker stays off until you turn it on.

@@ -70,6 +70,10 @@ class DocTests(unittest.TestCase):
         self.assertIn("Copy and the week export include that saved note.", readme)
         self.assertNotIn("blank Note section to fill in after you paste", readme)
 
+    def test_the_readme_says_the_repeated_dst_hour_shares_a_slot(self):
+        readme = (ROOT / "README.md").read_text(encoding="utf-8")
+        self.assertIn("When daylight saving time repeats an hour, both occurrences share that slot", readme)
+
 
 class ClipboardTests(unittest.TestCase):
     def test_copy_waits_for_the_clipboard_exit_code(self):
