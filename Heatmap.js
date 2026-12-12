@@ -40,6 +40,55 @@ function hoursActive(slots) {
   return (slots || 0) * 0.5
 }
 
+// buildWeeks puts one week in each column and one weekday in each row.
+// Sunday is the top row. The next row is the next calendar day.
+var YEAR_COLUMN_DAYS = 7
+var YEAR_ROW_DAYS = 1
+
+function yearMoveDelta(dx, dy) {
+  return dx * YEAR_COLUMN_DAYS + dy * YEAR_ROW_DAYS
+}
+
+function utcDayNumber(iso) {
+  var d = parseIso(iso)
+  return Date.UTC(d.getFullYear(), d.getMonth(), d.getDate()) / 86400000
+}
+
+function addDays(iso, delta) {
+  var d = parseIso(iso)
+  d.setDate(d.getDate() + delta)
+  return isoLocal(d)
+}
+
+function yearStep(iso, dx, dy, firstIso, lastIso) {
+  var next = addDays(iso, yearMoveDelta(dx, dy))
+  if (firstIso && next < firstIso) return iso
+  if (lastIso && next > lastIso) return iso
+  return next
+}
+
+function yearOrigin(rangeStart) {
+  var d = parseIso(rangeStart)
+  d.setDate(d.getDate() - d.getDay())
+  return isoLocal(d)
+}
+
+function yearCell(iso, rangeStart) {
+  var diff = utcDayNumber(iso) - utcDayNumber(yearOrigin(rangeStart))
+  var column = Math.floor(diff / YEAR_COLUMN_DAYS)
+  return { column: column, row: diff - column * YEAR_COLUMN_DAYS }
+}
+
+// PanelKeyCatcher reports a horizontal step as dx and a vertical step as dy.
+// h/l are the horizontal letters. k/j are the vertical letters.
+function keyStep(key) {
+  if (key === "Left" || key === "h" || key === "H") return { dx: -1, dy: 0 }
+  if (key === "Right" || key === "l" || key === "L") return { dx: 1, dy: 0 }
+  if (key === "Up" || key === "k" || key === "K") return { dx: 0, dy: -1 }
+  if (key === "Down" || key === "j" || key === "J") return { dx: 0, dy: 1 }
+  return null
+}
+
 function relativeAge(unixSeconds, nowMs) {
   if (typeof unixSeconds !== "number" || !isFinite(unixSeconds) || unixSeconds <= 0) return ""
   var seconds = Math.floor(nowMs / 1000 - unixSeconds)
@@ -75,7 +124,7 @@ function buildWeeks(startIso, endIso, days) {
         paint: cell && cell.paint ? cell.paint : "",
         label: cell && cell.label ? cell.label : "",
         headline: cell && cell.headline ? cell.headline : "",
-        hover: cell && cell.hover ? cell.hover : "no data/unknown",
+        hover: cell && cell.hover ? cell.hover : "not monitored yet",
         agentSlots: cell && cell.agentSlots ? cell.agentSlots : []
       })
       cursor.setDate(cursor.getDate() + 1)

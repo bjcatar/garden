@@ -51,6 +51,8 @@ Panel {
   property var weeks: []
   property var monthLabels: []
   property string selectedDate: ""
+  property string dayNoteDate: ""
+  property string weekNoteKey: ""
   property string scanHint: ""
   property bool firstScanDone: false
   property double lastScanAt: 0
@@ -61,12 +63,16 @@ Panel {
   property string panelView: "year"
   property bool weekCopied: false
   property bool resumeCopied: false
+  property string copyKind: ""
+  readonly property string updateCommand: "omarchy plugin update bjcatar.garden"
   property string selectedProject: ""
+  property bool keepYearSelection: false
   property bool popoutSwitchClosing: false
 
   onPanelViewChanged: {
     weekCopied = false
     if (panelView === "year") root.revealYear()
+    if (!root.settingsOpen) root.focusKeys()
   }
 
   readonly property var activityReport: {
@@ -126,9 +132,12 @@ Panel {
     Quickshell.execDetached(["omarchy-notification-send", "Garden", body, "-g", "󰹢"])
   }
 
-  function pasteToClipboard(markdown) {
+  function pasteToClipboard(markdown, kind) {
+    if (copyProc.running) return
     var omarchyPath = Quickshell.env("OMARCHY_PATH") || "/usr/share/omarchy"
-    Quickshell.execDetached([omarchyPath + "/bin/omarchy-clipboard-paste-text", "--copy-only", markdown])
+    root.copyKind = kind
+    copyProc.command = [omarchyPath + "/bin/omarchy-clipboard-paste-text", "--copy-only", markdown]
+    copyProc.running = true
   }
 
   function copyWeek() {
@@ -138,10 +147,7 @@ Panel {
       root.gardenNotify("This week fills in after a scan.")
       return
     }
-    root.pasteToClipboard(markdown)
-    root.gardenNotify("Week note copied. Paste into your notes.")
-    weekCopied = true
-    weekCopiedTimer.restart()
+    root.pasteToClipboard(markdown, "week")
   }
 
   function copyResume() {
@@ -151,10 +157,7 @@ Panel {
       root.gardenNotify("This week fills in after a scan.")
       return
     }
-    root.pasteToClipboard(markdown)
-    root.gardenNotify("Resume copied. Paste it into an agent.")
-    resumeCopied = true
-    resumeCopiedTimer.restart()
+    root.pasteToClipboard(markdown, "resume")
   }
 
   function weekDayColor(day) {
@@ -162,6 +165,7 @@ Panel {
     var coverage = day.coverage || ""
     if (coverage === "unknown" || coverage === "gap")
       return colorForSlots(0, "unknown")
+    if (coverage === "recovered") return colorForSlots(0, "recovered")
     if ((day.observedSlots || 0) > 0) return colorForSlots(day.observedSlots, "observed")
     if (coverage === "sampled") return colorForSlots(0, "blank")
     if ((day.commits || 0) > 0 || coverage === "git-history-only") return colorForSlots(1, "git-history-only")
@@ -178,6 +182,7 @@ Panel {
       panelView = "year"
       viewedWeek = ""
       selectedProject = ""
+      root.keepYearSelection = false
       pinToday = true
       selectedDate = todayIso
       root.revealYear()
@@ -185,7 +190,7 @@ Panel {
       weekCopied = false
       resumeCopied = false
       settingsOpen = false
-      if (rootField) rootField.focus = false
+      root.releaseEditors()
       setCenterHoverRevealSuppressed(false)
     }
   }
@@ -212,6 +217,13 @@ Panel {
 
   function revealYear() {
     if (!root.opened || root.panelView !== "year" || root.settingsOpen) return
+    if (root.keepYearSelection) {
+      root.keepYearSelection = false
+      if (yearFlick) yearFlick.holdToday = false
+      var picked = root.selectedDate
+      Qt.callLater(function() { if (yearFlick) root.scrollYearTo(picked) })
+      return
+    }
     root.selectedDate = root.todayIso
     if (!yearFlick) return
     yearFlick.holdToday = true
@@ -220,12 +232,40 @@ Panel {
     })
   }
 
+  function selectYearDay(iso) {
+    if (!iso) return
+    root.pinToday = false
+    root.selectedDate = iso
+    if (root.panelView === "year") {
+      root.keepYearSelection = false
+      if (yearFlick) yearFlick.holdToday = false
+      root.scrollYearTo(iso)
+      return
+    }
+    root.keepYearSelection = true
+    root.panelView = "year"
+  }
+
+  function releaseEditors() {
+    if (rootField) rootField.focus = false
+    if (noteField) noteField.focus = false
+    if (dayNoteField) dayNoteField.focus = false
+    if (emailRepoField) emailRepoField.focus = false
+    if (emailField) emailField.focus = false
+    if (ignoreField) ignoreField.focus = false
+  }
+
+  function focusKeys() {
+    root.releaseEditors()
+    if (root.opened && keyCatcher) keyCatcher.forceActiveFocus()
+  }
+
   function localTodayIso() {
     return Heatmap.isoLocal(new Date())
   }
 
   readonly property var todayView: {
-    var _ = dataRev
+    var _ = dataRev + root.clockMs
     var scanned = (snapshot.today && snapshot.today.date) ? snapshot.today.date : ""
     var headline = (snapshot.today && snapshot.today.headline) ? snapshot.today.headline : ""
     var rangeEnd = (snapshot.range && snapshot.range.end) ? snapshot.range.end : ""
@@ -249,7 +289,7 @@ Panel {
     if (typeof note === "string") return note
     var days = snapshot && snapshot.days
     if (!days || Object.keys(days).length === 0)
-      return "A filled square is a half-hour with a file change on this machine. A pale square was sampled and had no file change. Dim days were not sampled."
+      return "A filled square is a day with a file change on this machine. A pale square was sampled and had no file change. Dim days were not sampled."
     return ""
   }
   readonly property var selectedDay: (snapshot.days && selectedDate) ? snapshot.days[selectedDate] : null
@@ -261,6 +301,7 @@ Panel {
 
   function dayOutline(day) {
     if (!day || !day.inRange) return false
+    if (day.paint === "recovered" || day.coverage === "recovered") return true
     if (day.paint === "blank" || day.coverage === "sampled" || day.paint === "pale") return false
     return day.paint === "dim" || day.coverage === "unknown" || day.coverage === "gap"
   }
@@ -268,6 +309,8 @@ Panel {
   function colorForSlots(slots, coverage) {
     if (coverage === "unknown" || coverage === "gap")
       return Qt.rgba(contentForeground.r, contentForeground.g, contentForeground.b, 0.08)
+    if (coverage === "recovered")
+      return Qt.rgba(contentForeground.r, contentForeground.g, contentForeground.b, 0.14)
     if (coverage === "blank")
       return Qt.rgba(contentForeground.r, contentForeground.g, contentForeground.b, 0.22)
     var level = Heatmap.dayLevel(slots)
@@ -355,11 +398,15 @@ Panel {
   function keyHintLine() {
     var bits = ["Esc close"]
     if (!root.settingsOpen && root.panelView === "year")
-      bits.push("arrows or h j k l move the day")
+      bits.push("h/left and l/right change week, k/up and j/down change day")
+    else if (!root.settingsOpen && root.panelView === "projects")
+      bits.push("left and right change view, k/up and j/down change project")
     else if (!root.settingsOpen)
       bits.push("left and right change view")
     if (!root.settingsOpen && root.panelView === "week")
       bits.push("c copy week")
+    if (!root.settingsOpen)
+      bits.push("1 year, 2 this week, 3 projects")
     bits.push("r or Enter refresh")
     bits.push("Tab panels")
     return bits.join(" · ")
@@ -414,6 +461,7 @@ Panel {
   function syncNoteField() {
     if (noteField && noteField.activeFocus) return
     var week = root.shownWeek
+    root.weekNoteKey = week && week.start ? week.start : ""
     if (noteField) noteField.text = week && typeof week.note === "string" ? week.note : ""
   }
 
@@ -421,21 +469,21 @@ Panel {
     if (dayNoteField && dayNoteField.activeFocus) return
     var notes = root.snapshot && root.snapshot.dayNotes
     var text = ""
-    if (notes && root.selectedDate && typeof notes[root.selectedDate] === "string")
-      text = notes[root.selectedDate]
+    root.dayNoteDate = root.selectedDate
+    if (notes && root.dayNoteDate && typeof notes[root.dayNoteDate] === "string")
+      text = notes[root.dayNoteDate]
     if (dayNoteField) dayNoteField.text = text
   }
 
   function saveWeekNote() {
-    var week = root.shownWeek
-    if (!week || !week.start || noteProc.running) return
-    noteProc.command = ["python3", "-u", root.scanBin(), "--set-week-note", week.start, noteField ? noteField.text : ""]
+    if (!root.weekNoteKey || noteProc.running) return
+    noteProc.command = ["python3", "-u", root.scanBin(), "--set-week-note", root.weekNoteKey, noteField ? noteField.text : ""]
     noteProc.running = true
   }
 
   function saveDayNote() {
-    if (!root.selectedDate || noteProc.running) return
-    noteProc.command = ["python3", "-u", root.scanBin(), "--set-day-note", root.selectedDate, dayNoteField ? dayNoteField.text : ""]
+    if (!root.dayNoteDate || noteProc.running) return
+    noteProc.command = ["python3", "-u", root.scanBin(), "--set-day-note", root.dayNoteDate, dayNoteField ? dayNoteField.text : ""]
     noteProc.running = true
   }
 
@@ -469,6 +517,8 @@ Panel {
       line = "No successful scan yet. Timer enabled."
     else
       line = "No successful scan yet. Timer off."
+    if (root.snapshot.limits && root.snapshot.limits.length > 0)
+      line = line + " Some history was left out."
     var age = root.scanAgeText()
     return age ? line + " " + age : line
   }
@@ -508,9 +558,9 @@ Panel {
   }
 
   function close() {
-    // Release the input surfaces before doing optional bar/field cleanup.
+    root.releaseEditors()
     root.controller.hide()
-    if (rootField) rootField.focus = false
+    root.releaseEditors()
     setCenterHoverRevealSuppressed(false)
   }
 
@@ -552,13 +602,51 @@ Panel {
   }
 
   function moveDay(delta) {
-    if (!weeks.length) return
-    var iso = selectedDate || todayIso
-    var d = Heatmap.parseIso(iso)
-    d.setDate(d.getDate() + delta)
-    var next = Heatmap.isoLocal(d)
-    if (snapshot.days && snapshot.days[next] !== undefined)
-      selectedDate = next
+    var range = root.snapshot.range || {}
+    var first = range.start
+    var last = range.end || root.todayIso
+    var iso = root.selectedDate || last
+    if (!first || !iso || !delta) return
+    var next = Heatmap.addDays(iso, delta)
+    if (next < first || next > last) return
+    if (root.snapshot.days && root.snapshot.days[next] === undefined) return
+    root.pinToday = false
+    root.selectedDate = next
+    if (yearFlick) yearFlick.holdToday = false
+    root.scrollYearTo(next)
+  }
+
+  function moveYear(dx, dy) {
+    root.moveDay(Heatmap.yearMoveDelta(dx, dy))
+  }
+
+  function scrollYearTo(iso) {
+    if (!yearFlick || yearFlick.width < 1 || !root.weeks.length) return
+    var range = root.snapshot.range || {}
+    if (!range.start) return
+    var cell = Heatmap.yearCell(iso, range.start)
+    var stride = root.cell + root.gap
+    var x = cell.column * stride
+    var left = yearFlick.contentX
+    var right = left + yearFlick.width
+    var edge = x + stride
+    if (x < left)
+      yearFlick.contentX = Math.max(0, x)
+    else if (edge > right)
+      yearFlick.contentX = Math.max(0, Math.min(yearFlick.contentWidth - yearFlick.width, edge - yearFlick.width))
+  }
+
+  function moveProject(dy) {
+    var rows = root.projectRows || []
+    if (!rows.length || !dy) return
+    var names = []
+    for (var i = 0; i < rows.length; i++) names.push(rows[i].name)
+    var index = names.indexOf(root.selectedProject)
+    if (index < 0) index = dy > 0 ? -1 : names.length
+    var next = index + dy
+    if (next < 0) next = 0
+    if (next >= names.length) next = names.length - 1
+    root.selectedProject = names[next]
   }
 
   FileView {
@@ -623,6 +711,40 @@ Panel {
   }
 
   Process {
+    id: copyProc
+    onExited: function(code) {
+      var kind = root.copyKind
+      root.copyKind = ""
+      if (kind === "week") {
+        if (code === 0) {
+          root.gardenNotify("Week note copied. Paste into your notes.")
+          root.weekCopied = true
+          weekCopiedTimer.restart()
+        } else {
+          root.weekCopied = false
+          root.gardenNotify("Could not copy the week note.")
+        }
+        return
+      }
+      if (kind === "resume") {
+        if (code === 0) {
+          root.gardenNotify("Resume copied. Paste it into an agent.")
+          root.resumeCopied = true
+          resumeCopiedTimer.restart()
+        } else {
+          root.resumeCopied = false
+          root.gardenNotify("Could not copy the resume.")
+        }
+        return
+      }
+      if (kind === "update") {
+        if (code === 0) root.gardenNotify("Update command copied.")
+        else root.gardenNotify("Could not copy the update command.")
+      }
+    }
+  }
+
+  Process {
     id: noteProc
     onExited: function(code) {
       if (code !== 0) {
@@ -678,17 +800,20 @@ Panel {
       onActivateRequested: root.refresh()
       onMoveRequested: function(dx, dy) {
         if (root.settingsOpen) return
-        if (root.panelView !== "year") {
-          if (dx < 0) root.stepView(-1)
-          else if (dx > 0) root.stepView(1)
+        if (root.panelView === "year") {
+          if (dx !== 0 || dy !== 0) root.moveYear(dx, dy)
           return
         }
-        if (dx !== 0) root.moveDay(dx)
-        if (dy !== 0) root.moveDay(dy * 7)
+        if (root.panelView === "projects" && dy !== 0) root.moveProject(dy)
+        if (dx < 0) root.stepView(-1)
+        else if (dx > 0) root.stepView(1)
       }
       onTextKey: function(t) {
         if (t === "r" || t === "R") root.refresh()
         else if ((t === "c" || t === "C") && root.panelView === "week" && !root.settingsOpen) root.copyWeek()
+        else if (!root.settingsOpen && t === "1") root.panelView = "year"
+        else if (!root.settingsOpen && t === "2") root.panelView = "week"
+        else if (!root.settingsOpen && t === "3") root.panelView = "projects"
       }
 
       Flickable {
@@ -1034,10 +1159,7 @@ Panel {
                       anchors.fill: parent
                       enabled: !modelData.future
                       cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
-                      onClicked: {
-                        root.selectedDate = modelData.date
-                        root.panelView = "year"
-                      }
+                      onClicked: root.selectYearDay(modelData.date)
                     }
                   }
                   Text {
@@ -1183,6 +1305,16 @@ Panel {
                   width: parent.width
                   textFormat: Text.PlainText
                   text: projectRow.modelData.touched || ""
+                  color: root.dim
+                  font.family: root.contentFontFamily
+                  font.pixelSize: Style.font.caption
+                  wrapMode: Text.WordWrap
+                }
+                Text {
+                  visible: (projectRow.modelData.emailHint || "") !== ""
+                  width: parent.width
+                  textFormat: Text.PlainText
+                  text: projectRow.modelData.emailHint || ""
                   color: root.dim
                   font.family: root.contentFontFamily
                   font.pixelSize: Style.font.caption
@@ -1337,6 +1469,8 @@ Panel {
                               if (!modelData.inRange) return "transparent"
                               if (modelData.paint === "pale" || modelData.coverage === "git-history-only")
                                 return root.colorForSlots(modelData.slots || 0, "git-history-only")
+                              if (modelData.paint === "recovered" || modelData.coverage === "recovered")
+                                return root.colorForSlots(0, "recovered")
                               if (modelData.paint === "blank" || (modelData.coverage === "sampled" && !(modelData.observedSlots > 0)))
                                 return root.colorForSlots(0, "blank")
                               if (modelData.paint === "dim" || modelData.coverage === "unknown" || modelData.coverage === "gap")
@@ -1365,11 +1499,17 @@ Panel {
                               enabled: modelData.inRange
                               hoverEnabled: true
                               cursorShape: Qt.PointingHandCursor
-                              onClicked: root.selectedDate = modelData.date
+                              onClicked: root.selectYearDay(modelData.date)
                               PanelToolTip {
                                 visible: parent.containsMouse && modelData.inRange
-                                text: modelData.hover || "no data/unknown"
+                                text: modelData.hover || "not monitored yet"
                                 fontFamily: root.contentFontFamily
+                                contentItem: Text {
+                                  text: modelData.hover || "not monitored yet"
+                                  textFormat: Text.PlainText
+                                  font.family: root.contentFontFamily
+                                  wrapMode: Text.WordWrap
+                                }
                               }
                             }
                           }
@@ -1570,6 +1710,30 @@ Panel {
             }
 
             Text {
+              text: root.updateCommand
+              textFormat: Text.PlainText
+              color: root.accent
+              font.family: root.contentFontFamily
+              font.pixelSize: Style.font.caption
+              font.bold: true
+              MouseArea {
+                anchors.fill: parent
+                cursorShape: Qt.PointingHandCursor
+                enabled: !copyProc.running
+                onClicked: root.pasteToClipboard(root.updateCommand, "update")
+              }
+            }
+
+            Text {
+              width: parent.width
+              text: "Works for an install added from git. A manual copy needs reinstalling."
+              color: root.dim
+              font.family: root.contentFontFamily
+              font.pixelSize: Style.font.caption
+              wrapMode: Text.WordWrap
+            }
+
+            Text {
               width: parent.width
               textFormat: Text.PlainText
               text: {
@@ -1601,7 +1765,9 @@ Panel {
 
             Text {
               width: parent.width
-              text: "Marks half-hours when an agent counter moved."
+              text: root.sheet.agentsCollecting === true
+                ? "Marks half-hours when an agent counter moved."
+                : "Agent collection is off, so this stays empty. Set sources.agents to true in settings.json to record counters."
               color: root.dim
               font.family: root.contentFontFamily
               font.pixelSize: Style.font.caption

@@ -85,7 +85,7 @@ if (api.relativeAge(now / 1000 + 30, now) !== "") throw new Error("future");
 if (api.relativeAge(null, now) !== "") throw new Error("null");
 const weeks = api.buildWeeks("2026-10-24", "2026-10-24", {});
 const cell = weeks[0].filter(function(day) { return day.date === "2026-10-24"; })[0];
-if (!cell || cell.hover !== "no data/unknown") throw new Error("missing hover " + JSON.stringify(cell));
+if (!cell || cell.hover !== "not monitored yet") throw new Error("missing hover " + JSON.stringify(cell));
 """
         proc = subprocess.run(
             ["node", "-e", script, str(ROOT / "Heatmap.js")],
@@ -138,13 +138,21 @@ class DayHoverTests(unittest.TestCase):
         self.assertNotIn("agent", hover)
         blank = g.cover_days([], state, TODAY, TODAY)["2026-10-24"]
         self.assertEqual(blank.paint, "blank")
-        self.assertEqual(g.day_hover(blank), "no data/unknown")
+        self.assertEqual(g.day_hover(blank), "no file changes in the sampled window")
         unknown = g.cover_days([], g.parse_scan_state(None), TODAY, TODAY)["2026-10-24"]
         self.assertEqual(unknown.coverage, "unknown")
-        self.assertEqual(g.day_hover(unknown), "no data/unknown")
+        self.assertEqual(g.day_hover(unknown), "not monitored yet")
+        gap_state = g.parse_scan_state({
+            "firstSampleAt": datetime(2026, 10, 24, 9, 0).timestamp(),
+        })
+        gap = g.cover_days([], gap_state, TODAY, TODAY)["2026-10-24"]
+        self.assertEqual(gap.coverage, "gap")
+        self.assertEqual(g.day_hover(gap), "no successful scan")
+        self.assertNotEqual(g.day_hover(blank), g.day_hover(unknown))
+        self.assertNotEqual(g.day_hover(blank), g.day_hover(gap))
         panel = (ROOT / "Panel.qml").read_text(encoding="utf-8")
         tip = panel.split("PanelToolTip {", 1)[1].split("}", 1)[0]
-        self.assertIn('modelData.hover || "no data/unknown"', tip)
+        self.assertIn('modelData.hover || "not monitored yet"', tip)
         self.assertNotIn("repos", tip)
         self.assertIn("function keyHintLine()", panel)
         self.assertIn("Esc close", panel)
@@ -184,7 +192,7 @@ class AgentLensTests(unittest.TestCase):
         )["2026-10-24"]
         self.assertEqual(alone.observed_slots, 0)
         self.assertNotEqual(alone.paint, "lit")
-        self.assertEqual(g.day_hover(alone, agent_lens=False), "no data/unknown")
+        self.assertEqual(g.day_hover(alone, agent_lens=False), "not monitored yet")
         self.assertIn("agent counter moved", g.day_hover(alone, agent_lens=True))
         panel = (ROOT / "Panel.qml").read_text(encoding="utf-8")
         self.assertIn("root.snapshot.agentCounterLens === true", panel)
@@ -192,7 +200,8 @@ class AgentLensTests(unittest.TestCase):
         self.assertNotIn("agent edit", panel)
         marked = panel.split("function agentSlotMarked", 1)[1].split("function ", 1)[0]
         self.assertIn("agentCounterLens !== true", marked)
-        at = datetime(2026, 10, 24, 11, 57)
+        at = datetime.combine(date.today(), datetime.min.time()).replace(hour=11, minute=57)
+        iso = at.date().isoformat()
         snap = scan.build_heatmap(
             {
                 "roots": [],
@@ -204,11 +213,11 @@ class AgentLensTests(unittest.TestCase):
             _state(at, agents="ok"),
             [],
             [
-                {"type": "file", "day": "2026-10-24", "slot": 20, "repo": "garden", "path": "a.py"},
-                {"type": "agent", "day": "2026-10-24", "slot": 22, "agent": "bot"},
+                {"type": "file", "day": iso, "slot": 20, "repo": "garden", "path": "a.py"},
+                {"type": "agent", "day": iso, "slot": 22, "agent": "bot"},
             ],
         )
-        row = snap["days"]["2026-10-24"]
+        row = snap["days"][iso]
         self.assertEqual(snap["lastAttemptAt"], at.timestamp())
         self.assertIs(snap["agentCounterLens"], False)
         self.assertNotIn("agentSlots", row)
@@ -269,7 +278,8 @@ class FixtureTests(unittest.TestCase):
         names = {row["name"] for row in snap["repos"]}
         self.assertEqual(names, {"garden", "dotfiles", "notes"})
         hovers = [row["hover"] for row in snap["days"].values()]
-        self.assertTrue(any(item == "no data/unknown" for item in hovers))
+        self.assertTrue(any(item == "no file changes in the sampled window" for item in hovers))
+        self.assertFalse(any(item == "no data/unknown" for item in hovers))
         lit = [item for item in hovers if "half-hour" in item]
         self.assertTrue(lit)
         self.assertTrue(any("garden" in item or "dotfiles" in item or "notes" in item for item in lit))
@@ -348,7 +358,7 @@ class YearScrollTests(unittest.TestCase):
 class ListingTests(unittest.TestCase):
     def test_manifest_description_matches_the_readme(self):
         manifest = json.loads((ROOT / "manifest.json").read_text(encoding="utf-8"))
-        self.assertEqual(manifest["version"], "0.5.2")
+        self.assertEqual(manifest["version"], "0.5.3")
         self.assertEqual(manifest["description"], DESCRIPTION)
         readme = (ROOT / "README.md").read_text(encoding="utf-8")
         self.assertIn(DESCRIPTION, readme)

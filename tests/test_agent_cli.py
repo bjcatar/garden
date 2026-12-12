@@ -149,6 +149,10 @@ class WeekViewTests(unittest.TestCase):
         self.assertFalse(g.heatmap_is_fresh({"generatedAt": "2026-10-25T12:02:00"}, now))
         self.assertFalse(g.heatmap_is_fresh({}, now))
         self.assertFalse(g.heatmap_is_fresh({"generatedAt": "not-a-time"}, now))
+        monday = datetime(2026, 10, 26, 0, 5, 0)
+        self.assertFalse(g.heatmap_is_fresh({"generatedAt": "2026-10-25T23:50:00"}, monday))
+        thursday = datetime(2026, 10, 22, 0, 5, 0)
+        self.assertFalse(g.heatmap_is_fresh({"generatedAt": "2026-10-21T23:50:00"}, thursday))
 
 
 class AgentCliTests(unittest.TestCase):

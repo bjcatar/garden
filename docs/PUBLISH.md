@@ -144,39 +144,24 @@ The catalog keeps the previous snapshot until publication finishes. A newer comm
 
 `preview.png` is a PNG, 1280 by 780, 99638 bytes. Its sha256 is `bb54edab720cc0093ba2f2996b7355a8c75ab49be762332b136e9dceb635c9ee`. That file predates the **Year**, **This week**, and **Projects** switcher in `Panel.qml`. Capture a new preview on Omarchy before the next marketplace update. Do not commit a drawn stand-in.
 
-The marketplace reads one root preview. Put the open panel on **Year** in `preview.png`. A sprout click opens **Year**.
+The marketplace reads one root preview. The only source is the fixture. It opens the panel on **Year**, scrolled to today, with the seeded projects `garden`, `dotfiles`, and `notes`. Capture the panel region only. Do not capture a real home directory, a real path, or a username.
 
-These frames are optional.
+```bash
+python3 scripts/garden-fixture.py --launch
+```
 
-- The bar sprout in its slot.
-- The panel on **This week**.
-- The panel on **Projects**.
+Close the window when the shot is done. The fixture sets `HOME` to an empty temporary directory, so the panel cannot show your folders.
 
-1. Install the commit you will tag, using the rsync block in the README.
-2. Run `omarchy restart shell`.
-3. Open the panel and select the view you are capturing.
-4. Capture the region.
+Read the size. It must be at most 50 MB and 40 megapixels. You do not have to resize it to 1280 by 780.
 
-   ```bash
-   grim -g "$(slurp)" preview.png
-   ```
+```bash
+python3 - <<'PY'
+import struct
+from pathlib import Path
+data = Path("preview.png").read_bytes()
+width, height = struct.unpack(">II", data[16:24])
+print(f"{width}x{height} {len(data)} bytes {width * height / 1e6:.2f} megapixels")
+PY
+```
 
-   Spectacle can write the same file.
-
-   ```bash
-   spectacle -r -b -o preview.png
-   ```
-
-5. Read the size. It must be at most 50 MB and 40 megapixels. You do not have to resize it to 1280 by 780.
-
-   ```bash
-   python3 - <<'PY'
-   import struct
-   from pathlib import Path
-   data = Path("preview.png").read_bytes()
-   width, height = struct.unpack(">II", data[16:24])
-   print(f"{width}x{height} {len(data)} bytes {width * height / 1e6:.2f} megapixels")
-   PY
-   ```
-
-6. Confirm `sha256sum preview.png` differs from the digest above, then commit `preview.png` with the release.
+Confirm `sha256sum preview.png` differs from the digest above, then commit `preview.png` with the release.

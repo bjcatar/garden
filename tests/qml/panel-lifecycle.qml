@@ -298,6 +298,12 @@ ShellRoot {
         check(garden.selectedDate === garden.todayIso, "Selected day was not today")
         yearFlick.scrollToToday()
         check(Math.abs(yearFlick.contentX - 720) < 2, "Return to Year left today clipped: " + yearFlick.contentX)
+        garden.panelView = "week"
+        garden.selectYearDay("2026-06-15")
+        check(garden.panelView === "year", "Day click did not open Year")
+        check(garden.selectedDate === "2026-06-15", "Day click was replaced with today")
+        check(yearFlick.holdToday === false, "Day click pinned the grid on today")
+        check(garden.pinToday === false, "A rescan would replace the picked day")
         garden.close()
 
         child.open = Qt.binding(function() { return garden.opened })

@@ -15,6 +15,8 @@ from typing import Any, Dict, Iterable, List, Literal, Mapping, Optional, Sequen
 SLOT_MINUTES = 30
 SLOTS_PER_DAY = 24 * 60 // SLOT_MINUTES  # 48
 HEATMAP_FRESH_SECONDS = 15 * 60
+SCAN_INTERVAL_S = HEATMAP_FRESH_SECONDS
+SCAN_GAP_SLACK_S = 120
 MAX_FILE_BYTES = 2 * 1024 * 1024
 CODE_SUFFIXES = {
     ".py", ".js", ".ts", ".tsx", ".jsx", ".qml", ".rs", ".go", ".c", ".h", ".cpp",
@@ -504,6 +506,7 @@ def settings_sheet(
         "authorEmails": emails,
         "repoEmails": repo_email_rows,
         "agentCounterLens": normalized.get("agentCounterLens") is True,
+        "agentsCollecting": (normalized.get("sources") or {}).get("agents") is True,
     }
 
 
@@ -672,6 +675,84 @@ def retain_events(events: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
     return list(events)
 
 
+LEDGER_KEEP_DAYS = 365
+
+
+def ledger_keep_start(today: date) -> date:
+    """First local day kept in the ledger. The span through today is 365 days."""
+    if isinstance(today, datetime) or not isinstance(today, date):
+        raise TypeError("today must be a date")
+    return today - timedelta(days=LEDGER_KEEP_DAYS - 1)
+
+
+def cap_ledger_text(text: str, limit: int) -> tuple[str, bool]:
+    """Keep the newest lines that fit in limit bytes. The bool is true when lines were dropped."""
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit < 0:
+        raise ValueError("limit")
+    raw = (text or "").encode("utf-8")
+    if len(raw) <= limit:
+        return text or "", False
+    tail = raw[-limit:]
+    newline = tail.find(b"\n")
+    if newline >= 0:
+        tail = tail[newline + 1:]
+    body = tail.decode("utf-8", errors="replace")
+    if body and not body.endswith("\n"):
+        body += "\n"
+    return body, True
+
+
+EMAIL_GAP_HINT = "commits by a different address aren't counted, add it in Settings"
+
+
+def attach_email_hints(activity: Dict[str, Any], labels: Sequence[str]) -> None:
+    """Mark projects whose commits were skipped. The hint does not include an address."""
+    if not isinstance(activity, dict) or not labels:
+        return
+    projects = activity.get("projects")
+    if not isinstance(projects, list):
+        projects = []
+        activity["projects"] = projects
+    by_name: Dict[str, Dict[str, Any]] = {}
+    for project in projects:
+        if isinstance(project, dict) and isinstance(project.get("name"), str):
+            by_name[project["name"]] = project
+    for label in labels:
+        if not isinstance(label, str) or not label:
+            continue
+        project = by_name.get(label)
+        if project is None:
+            project = {
+                "name": label,
+                "touched": "",
+                "windows": [],
+                "recentCommits": [],
+                "thisWeek": False,
+            }
+            projects.append(project)
+            by_name[label] = project
+        project["emailHint"] = EMAIL_GAP_HINT
+
+
+def compact_ledger_text(text: str, cutoff: date) -> str:
+    """Drop events before cutoff. Malformed lines stay. A second call returns the same text."""
+    cutoff_iso = cutoff.isoformat()
+    kept: List[str] = []
+    for line in (text or "").splitlines():
+        if not line.strip():
+            continue
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            kept.append(line)
+            continue
+        day = event.get("day") if isinstance(event, dict) else None
+        if isinstance(day, str) and day < cutoff_iso:
+            continue
+        kept.append(line)
+    return ("\n".join(kept) + "\n") if kept else ""
+
+
 def reflog_action(subject: str) -> str:
     text = (subject or "").strip()
     if not text:
@@ -744,6 +825,10 @@ def _parse_event(raw: Any) -> Optional[tuple]:
     subject = raw.get("subject")
     raw_path = raw.get("path")
     path = raw_path.strip().replace("\\", "/") if isinstance(raw_path, str) else ""
+    raw_mtime = raw.get("mtime")
+    mtime = None
+    if isinstance(raw_mtime, (int, float)) and not isinstance(raw_mtime, bool):
+        mtime = float(raw_mtime)
     return (
         when,
         slot,
@@ -752,6 +837,7 @@ def _parse_event(raw: Any) -> Optional[tuple]:
         digest.strip() if isinstance(digest, str) else "",
         subject.strip() if isinstance(subject, str) else "",
         path,
+        mtime,
     )
 
 
@@ -829,7 +915,7 @@ def _keep_file(kept: Optional[tuple], slot: int, cell: Mapping[str, Any]) -> Opt
 
 def _week_spans(rows: Sequence[tuple], week_start: date, today: date) -> List[Dict[str, Any]]:
     by_day: Dict[date, Dict[int, Dict[str, Any]]] = {}
-    for order, (when, slot, kind, repo, _digest, _subject, path) in enumerate(rows):
+    for order, (when, slot, kind, repo, _digest, _subject, path, *_rest) in enumerate(rows):
         if when < week_start or when > today:
             continue
         cell = by_day.setdefault(when, {}).setdefault(
@@ -888,7 +974,7 @@ def _span_payload(
 
 def _attach_also(projects: List[Dict[str, Any]], rows: Sequence[tuple]) -> None:
     present: Dict[tuple, Set[str]] = {}
-    for when, slot, _kind, repo, _digest, _subject, _path in rows:
+    for when, slot, _kind, repo, _digest, _subject, _path, *_rest in rows:
         if repo:
             present.setdefault((when, slot), set()).add(repo)
     for project in projects:
@@ -917,16 +1003,33 @@ def _touch_path(rows: Sequence[tuple], last: tuple) -> str:
     return kept
 
 
+def _later_touch(row: tuple, last: Optional[tuple]) -> bool:
+    """Same day and slot: the later mtime wins when both rows have one. Otherwise listing order wins."""
+    if last is None:
+        return True
+    if (row[0], row[1]) != (last[0], last[1]):
+        return (row[0], row[1]) > (last[0], last[1])
+    row_m = row[7] if len(row) > 7 else None
+    last_m = last[7] if len(last) > 7 else None
+    if (
+        isinstance(row_m, float)
+        and isinstance(last_m, float)
+        and row_m != last_m
+    ):
+        return row_m > last_m
+    return True
+
+
 def _project_payload(name: str, rows: Sequence[tuple], limit_windows: Optional[int]) -> Dict[str, Any]:
     by_day: Dict[date, Dict[int, Set[str]]] = {}
     active_days: Set[date] = set()
     last: Optional[tuple] = None
     for row in rows:
-        when, slot, kind, _repo, _digest, _subject, _path = row
+        when, slot, kind, _repo, _digest, _subject, _path, *_rest = row
         by_day.setdefault(when, {}).setdefault(slot, set()).add(kind)
         if kind in _OBSERVED:
             active_days.add(when)
-        if last is None or (when, slot) >= (last[0], last[1]):
+        if _later_touch(row, last):
             last = row
     windows: List[Dict[str, Any]] = []
     for when in sorted(by_day):
@@ -1035,11 +1138,28 @@ def shown_week_start(today: date, anchor: Optional[date] = None) -> date:
     return _monday_on_or_before(chosen)
 
 
+def _activity_rows(
+    events: Optional[Iterable[Any]],
+    today: date,
+    coverage: Optional[Dict[str, str]],
+) -> List[tuple]:
+    rows: List[tuple] = []
+    for raw in events or []:
+        parsed = _parse_event(raw)
+        if parsed is None or parsed[0] > today:
+            continue
+        if isinstance(coverage, dict) and coverage.get(parsed[0].isoformat()) == "unknown":
+            continue
+        rows.append(parsed)
+    return rows
+
+
 def summarize_activity(
     events: Optional[Iterable[Any]],
     today: date,
     coverage: Optional[Dict[str, str]] = None,
     week_of: Optional[date] = None,
+    parsed_rows: Optional[Sequence[tuple]] = None,
 ) -> Dict[str, Any]:
     """This week and projects from ledger events.
 
@@ -1052,14 +1172,7 @@ def summarize_activity(
     week_start = shown_week_start(today, week_of)
     week_end = week_start + timedelta(days=6)
     week_limit = min(week_end, today)
-    rows: List[tuple] = []
-    for raw in events or []:
-        parsed = _parse_event(raw)
-        if parsed is None or parsed[0] > today:
-            continue
-        if isinstance(coverage, dict) and coverage.get(parsed[0].isoformat()) == "unknown":
-            continue
-        rows.append(parsed)
+    rows = list(parsed_rows) if parsed_rows is not None else _activity_rows(events, today, coverage)
 
     by_repo: Dict[str, List[tuple]] = {}
     for row in rows:
@@ -1074,7 +1187,7 @@ def summarize_activity(
     day_commits: Dict[date, List[tuple]] = {}
     day_projects: Dict[date, Set[str]] = {}
     for row in rows:
-        when, slot, kind, repo, _digest, _subject, _path = row
+        when, slot, kind, repo, _digest, _subject, _path, *_rest = row
         if repo:
             day_projects.setdefault(when, set()).add(repo)
         if kind == "git":
@@ -1142,6 +1255,13 @@ def summarize_activity(
 
     days_active = sum(1 for day in days_out if day["observedSlots"] > 0)
     machine_hours = hours_active(len(observed))
+    coverage_counts: Dict[str, int] = {}
+    for day in days_out:
+        if day.get("future"):
+            continue
+        label = day.get("coverage")
+        if isinstance(label, str) and label:
+            coverage_counts[label] = coverage_counts.get(label, 0) + 1
 
     def week_note(report: Dict[str, Any]) -> str:
         blocks = [
@@ -1159,6 +1279,10 @@ def summarize_activity(
             else:
                 day_lines.append(f"{day['weekday']} {day['date']}.")
         blocks.append("\n".join(day_lines))
+        counts = report.get("coverage")
+        if isinstance(counts, dict) and counts:
+            bits = [f"{counts[key]} {key}" for key in sorted(counts)]
+            blocks.append("Coverage: " + ", ".join(bits))
         if report["spans"]:
             blocks.append("## Windows")
             blocks.append("\n".join(span["line"] for span in report["spans"]))
@@ -1207,6 +1331,8 @@ def summarize_activity(
         "projects": week_projects,
         "recentCommits": recent,
     }
+    if coverage_counts:
+        week["coverage"] = coverage_counts
     week["markdown"] = week_note(week)
     week["copyHint"] = week_copy_hint(week)
     week["resume"] = resume_markdown(week)
@@ -1221,9 +1347,10 @@ def earlier_weeks(
     """Week reports before the current week, keyed by Monday, within the year window."""
     current = shown_week_start(today)
     cursor = _monday_on_or_before(today - timedelta(days=364))
+    rows = _activity_rows(events, today, coverage)
     found: Dict[str, Dict[str, Any]] = {}
     while cursor < current:
-        week = summarize_activity(events, today, coverage, week_of=cursor)["week"]
+        week = summarize_activity(None, today, coverage, week_of=cursor, parsed_rows=rows)["week"]
         found[week["start"]] = week
         cursor += timedelta(days=7)
     return found
@@ -1343,6 +1470,10 @@ def heatmap_is_fresh(
     age = (now - generated).total_seconds()
     if age < -60:
         return False
+    if generated.date() != now.date():
+        return False
+    if shown_week_start(generated.date()) != shown_week_start(now.date()):
+        return False
     return age <= fresh_seconds
 
 
@@ -1377,6 +1508,9 @@ def week_summary(week: Mapping[str, Any]) -> Dict[str, Any]:
     ]
     if commits:
         summary["recentCommits"] = commits
+    counts = week.get("coverage")
+    if isinstance(counts, dict) and counts:
+        summary["coverage"] = {str(key): int(counts[key]) for key in sorted(counts)}
     return summary
 
 
@@ -1614,14 +1748,205 @@ Probe = ProbeOff | ProbeOk | ProbeFailed
 
 @dataclass(frozen=True)
 class FileWindow:
-    """One fully successful file walk, as a half-open unix interval [start, end)."""
+    """One file-walk interval [start, end). recovered is a gap filled in later."""
 
     start: float
     end: float
+    kind: Literal["sampled", "recovered"] = "sampled"
 
     def __post_init__(self) -> None:
         if self.end <= self.start:
             raise ValueError("file window end must be greater than start")
+        if self.kind not in ("sampled", "recovered"):
+            raise ValueError("file window kind")
+
+
+def _spans_local_days(start: float, end: float) -> bool:
+    """True when [start, end) covers two local dates. An end on midnight stays on the day it closes."""
+    if end <= start:
+        return False
+    return _local_dt(start).date() != _local_dt(end - 0.001).date()
+
+
+def _coerce_runs(runs: Sequence[float] | None) -> tuple[float, ...]:
+    if not runs:
+        return ()
+    found = sorted(float(item) for item in runs if _is_num(item) and float(item) > 0)
+    unique: List[float] = []
+    for item in found:
+        if unique and item - unique[-1] < 1:
+            continue
+        unique.append(item)
+    return tuple(unique)
+
+
+def _trim_runs(runs: Sequence[float], now: float) -> tuple[float, ...]:
+    cutoff = now - 366 * 24 * 60 * 60
+    return tuple(item for item in _coerce_runs(runs) if item >= cutoff)
+
+
+def reconcile_file_windows(
+    windows: Sequence[FileWindow],
+    runs: Sequence[float] | None = None,
+    interval: float = SCAN_INTERVAL_S,
+    slack: float = SCAN_GAP_SLACK_S,
+) -> tuple[FileWindow, ...]:
+    """A sampled window that crosses midnight needs a scan run for the time it claims.
+
+    Runs prove the stretches that were actually scanned. A gap longer than the
+    timer interval becomes recovered, except the last interval before the next
+    run. With no runs, only that trailing interval stays sampled.
+    """
+    points = _coerce_runs(runs)
+    limit = interval + slack
+    pieces: List[FileWindow] = []
+    for window in windows:
+        if window.kind != "sampled" or not _spans_local_days(window.start, window.end):
+            pieces.append(window)
+            continue
+        pieces.extend(_split_sampled_window(window, points, interval, limit))
+    return merge_windows(pieces)
+
+
+def _split_sampled_window(
+    window: FileWindow,
+    runs: Sequence[float],
+    interval: float,
+    limit: float,
+) -> tuple[FileWindow, ...]:
+    marks = [item for item in runs if window.start < item <= window.end]
+    if not marks or marks[-1] < window.end:
+        marks.append(window.end)
+    cursor = window.start
+    covered = True
+    for run in marks:
+        if run - cursor > limit:
+            covered = False
+            break
+        cursor = run
+    if covered:
+        return (FileWindow(window.start, window.end, "sampled"),)
+    cursor = window.start
+    pieces: List[FileWindow] = []
+    for run in marks:
+        if run <= cursor:
+            continue
+        if run - cursor <= limit:
+            pieces.append(FileWindow(cursor, run, "sampled"))
+        else:
+            sampled_from = max(cursor, run - interval)
+            if sampled_from > cursor:
+                pieces.append(FileWindow(cursor, sampled_from, "recovered"))
+            if run > sampled_from:
+                pieces.append(FileWindow(sampled_from, run, "sampled"))
+        cursor = run
+    return tuple(pieces)
+
+
+def _finished_scan_message(message: str) -> bool:
+    return "Finished " in message and "Garden activity scan" in message
+
+
+def parse_journal_runs(text: str) -> tuple[float, ...]:
+    """Timestamps of successful garden-scan.service finishes, in seconds.
+
+    Accepts journalctl JSON and short-unix lines. Failed starts are ignored.
+    """
+    found: List[float] = []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        if line.startswith("{"):
+            try:
+                row = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(row, dict):
+                continue
+            message = row.get("MESSAGE")
+            if not isinstance(message, str) or not _finished_scan_message(message):
+                continue
+            stamp = row.get("__REALTIME_TIMESTAMP")
+            if isinstance(stamp, str) and stamp.isdigit():
+                found.append(int(stamp) / 1_000_000)
+            elif _is_num(stamp):
+                found.append(float(stamp) / 1_000_000)
+            continue
+        stamp, _, rest = line.partition(" ")
+        if stamp.isdigit() and _finished_scan_message(rest):
+            found.append(float(stamp))
+    return _coerce_runs(found)
+
+
+def journal_since(raw: Mapping[str, Any] | None) -> float | None:
+    """Earliest start of a multi-day sampled window, for a journal query."""
+    if not isinstance(raw, Mapping):
+        return None
+    windows = raw.get("fileWindows")
+    if not isinstance(windows, list):
+        return None
+    earliest: float | None = None
+    for pair in windows:
+        if not isinstance(pair, (list, tuple)) or len(pair) < 2:
+            continue
+        if len(pair) > 2 and pair[2] == "recovered":
+            continue
+        if not _is_num(pair[0]) or not _is_num(pair[1]):
+            continue
+        start, end = float(pair[0]), float(pair[1])
+        if not _spans_local_days(start, end):
+            continue
+        earliest = start if earliest is None or start < earliest else earliest
+    return earliest
+
+
+def stored_window_needs_journal(raw: Mapping[str, Any] | None) -> bool:
+    """A multi-day sampled window with no stored runs still needs the scan journal."""
+    if not isinstance(raw, Mapping) or raw.get("scanRuns"):
+        return False
+    windows = raw.get("fileWindows")
+    if not isinstance(windows, list):
+        return False
+    for pair in windows:
+        if not isinstance(pair, (list, tuple)) or len(pair) < 2:
+            continue
+        if len(pair) > 2 and pair[2] == "recovered":
+            continue
+        if not _is_num(pair[0]) or not _is_num(pair[1]):
+            continue
+        if _spans_local_days(float(pair[0]), float(pair[1])):
+            return True
+    return False
+
+
+def merge_windows(windows: Sequence[FileWindow]) -> tuple[FileWindow, ...]:
+    """Merge overlapping windows of the same kind. Sampled and recovered stay apart."""
+    buckets: Dict[str, List[tuple[float, float]]] = {"sampled": [], "recovered": []}
+    for window in windows:
+        kind = "recovered" if window.kind == "recovered" else "sampled"
+        buckets[kind].append((window.start, window.end))
+    merged: List[FileWindow] = []
+    for kind, spans in buckets.items():
+        merged.extend(FileWindow(start, end, kind) for start, end in _merge_spans(spans))
+    merged.sort(key=lambda window: (window.start, window.kind))
+    return tuple(merged)
+
+
+def extend_file_windows(
+    windows: Sequence[FileWindow],
+    since: float,
+    now: float,
+    midnight: float,
+) -> tuple[FileWindow, ...]:
+    """A gap before today's midnight is recovered. The walk on the scan day stays sampled."""
+    added = list(windows)
+    if since < midnight:
+        added.append(FileWindow(since, now, "recovered"))
+    live_start = since if since > midnight else midnight
+    if now > live_start:
+        added.append(FileWindow(live_start, now, "sampled"))
+    return merge_windows(added)
 
 
 @dataclass(frozen=True)
@@ -1640,12 +1965,16 @@ class ScanState:
     file_failures: tuple[str, ...] = ()
     agent_count_day: str | None = None
     file_retries: tuple[tuple[str, float], ...] = ()
+    scan_runs: tuple[float, ...] = ()
 
     def to_json(self) -> dict[str, Any]:
         """state.json object. Omits lastSampleAt and seenGit."""
         payload: dict[str, Any] = {
             "fileCursor": self.file_cursor,
-            "fileWindows": [[window.start, window.end] for window in self.file_windows],
+            "fileWindows": [
+                [window.start, window.end, "recovered"] if window.kind == "recovered" else [window.start, window.end]
+                for window in self.file_windows
+            ],
             "okAt": {
                 "files": self.files_ok_at,
                 "git": self.git_ok_at,
@@ -1659,6 +1988,8 @@ class ScanState:
             payload["fileRetries"] = [[label, start] for label, start in self.file_retries]
         if self.agent_count_day:
             payload["agentCountDay"] = self.agent_count_day
+        if self.scan_runs:
+            payload["scanRuns"] = list(self.scan_runs)
         if self.first_sample_at is not None:
             payload = {"firstSampleAt": self.first_sample_at, **payload}
         if (
@@ -1687,7 +2018,7 @@ class ScanPlan:
 @dataclass(frozen=True)
 class DayCoverage:
     day: str
-    coverage: Literal["unknown", "gap", "sampled", "git-history-only"]
+    coverage: Literal["unknown", "gap", "sampled", "git-history-only", "recovered"]
     observed_slots: int
     observed_slot_indexes: tuple[int, ...]
     slots: int
@@ -1699,7 +2030,7 @@ class DayCoverage:
     by_slot: dict[str, Any]
     intervals: tuple[tuple[float, float], ...]
     read_at: float | None
-    paint: Literal["dim", "pale", "lit", "blank"]
+    paint: Literal["dim", "pale", "lit", "blank", "recovered"]
     label: str
     headline: str
     agent_slots: tuple[int, ...] = ()
@@ -1766,7 +2097,17 @@ def combine_file_probes(parts: Sequence[ProbeOk | ProbeFailed]) -> ProbeOk | Pro
     return ProbeOk(events=tuple(events), paths=named)
 
 
-def parse_scan_state(raw: Mapping[str, Any] | None) -> ScanState:
+def _listed_runs(raw: Mapping[str, Any]) -> tuple[float, ...]:
+    listed = raw.get("scanRuns")
+    if not isinstance(listed, list):
+        return ()
+    return tuple(item for item in listed if _is_num(item))
+
+
+def parse_scan_state(
+    raw: Mapping[str, Any] | None,
+    runs: Sequence[float] | None = None,
+) -> ScanState:
     """Read state.json. firstSampleAt and lastSampleAt never become a window or a success clock."""
     if not isinstance(raw, Mapping):
         return _blank_state()
@@ -1780,16 +2121,27 @@ def parse_scan_state(raw: Mapping[str, Any] | None) -> ScanState:
     if cursor < 0:
         cursor = 0
 
-    spans: List[tuple[float, float]] = []
+    parsed_windows: List[FileWindow] = []
     raw_windows = raw.get("fileWindows")
     if isinstance(raw_windows, list):
         for pair in raw_windows:
-            if not isinstance(pair, (list, tuple)) or len(pair) != 2:
+            if not isinstance(pair, (list, tuple)) or len(pair) < 2:
                 continue
             if not _is_num(pair[0]) or not _is_num(pair[1]):
                 continue
-            spans.append((float(pair[0]), float(pair[1])))
-    windows = tuple(FileWindow(start, end) for start, end in _merge_spans(spans))
+            kind = "recovered" if len(pair) > 2 and pair[2] == "recovered" else "sampled"
+            if float(pair[1]) <= float(pair[0]):
+                continue
+            parsed_windows.append(FileWindow(float(pair[0]), float(pair[1]), kind))
+    evidence = runs if runs is not None else _listed_runs(raw)
+    newest = cursor
+    for window in parsed_windows:
+        newest = window.end if window.end > newest else newest
+    for item in evidence:
+        if _is_num(item) and float(item) > newest:
+            newest = float(item)
+    kept_runs = _trim_runs(evidence, newest)
+    windows = reconcile_file_windows(parsed_windows, kept_runs)
 
     first = raw.get("firstSampleAt")
     first_sample_at = float(first) if _is_num(first) and float(first) > 0 else None
@@ -1842,6 +2194,7 @@ def parse_scan_state(raw: Mapping[str, Any] | None) -> ScanState:
         file_failures=tuple(failures),
         agent_count_day=agent_count_day,
         file_retries=_file_retries(raw.get("fileRetries")),
+        scan_runs=kept_runs,
     )
 
 
@@ -1903,15 +2256,14 @@ def plan_scan(
     agent_counts = state.agent_counts
     file_failures = state.file_failures
     agent_count_day = state.agent_count_day
+    scan_runs = state.scan_runs
 
     if files_mark == "ok":
         files_ok_at = _forward(files_ok_at, now)
         file_failures = _probe_paths(files)
+        scan_runs = _trim_runs((*scan_runs, now), now)
         if now > since:
-            file_windows = tuple(
-                FileWindow(start, end)
-                for start, end in _merge_spans([*[(w.start, w.end) for w in file_windows], (since, now)])
-            )
+            file_windows = extend_file_windows(file_windows, since, now, midnight)
             file_cursor = now
     elif files_mark == "failed":
         file_failures = _probe_paths(files)
@@ -1961,6 +2313,7 @@ def plan_scan(
             file_failures=file_failures,
             agent_count_day=agent_count_day,
             file_retries=tuple(sorted(retries.items())),
+            scan_runs=scan_runs,
         ),
     )
 
@@ -2025,6 +2378,46 @@ def _first_local_day(state: ScanState) -> date | None:
     return None
 
 
+def _clipped_spans(
+    windows: Sequence[FileWindow],
+    day_start: float,
+    day_end: float,
+) -> tuple[tuple[float, float], ...]:
+    clipped = []
+    for window in windows:
+        piece = _clip_span(window.start, window.end, day_start, day_end)
+        if piece is not None:
+            clipped.append(piece)
+    return _merge_spans(clipped)
+
+
+def _span_length(spans: Sequence[tuple[float, float]]) -> float:
+    return sum(end - start for start, end in spans)
+
+
+def _uncovered_length(
+    holes: Sequence[tuple[float, float]],
+    cover: Sequence[tuple[float, float]],
+) -> float:
+    """Seconds of holes that cover does not overlap. Both sequences are sorted and merged."""
+    total = 0.0
+    for start, end in holes:
+        cursor = start
+        for left, right in cover:
+            if right <= cursor:
+                continue
+            if left >= end:
+                break
+            if left > cursor:
+                total += min(left, end) - cursor
+            cursor = right if right > cursor else cursor
+            if cursor >= end:
+                break
+        if cursor < end:
+            total += end - cursor
+    return total
+
+
 def _day_label(
     pretty: str,
     coverage: str,
@@ -2033,6 +2426,7 @@ def _day_label(
     read_at: float | None,
     day_start: float,
     day_end: float,
+    scanned_earlier: bool = False,
 ) -> str:
     if coverage == "unknown":
         return f"{pretty} · not monitored yet"
@@ -2052,6 +2446,17 @@ def _day_label(
         and intervals[0][1] == day_end
         and later
     )
+    if coverage == "recovered":
+        spans = ", ".join(_span_text(start, end, day_end) for start, end in intervals)
+        if full_day:
+            label = f"{pretty} · no file changes still on disk · read {_stamp(read_at)}"
+        else:
+            label = f"{pretty} · no file changes still on disk · {spans}"
+            if intervals and intervals[0][0] > day_start and not scanned_earlier:
+                label += f" · before {_ampm(_local_dt(intervals[0][0]))} was not sampled"
+            if later:
+                label += f" · read {_stamp(read_at)}"
+        return label
     if full_day:
         return f"{pretty} · no file changes still on disk · sampled {_stamp(read_at)}"
     noun = "windows" if len(intervals) > 1 else "window"
@@ -2071,6 +2476,8 @@ def _day_headline(coverage: str, observed: int) -> str:
         return "No successful scan today"
     if coverage == "git-history-only":
         return "Git history only today"
+    if coverage == "recovered":
+        return "No file changes still on disk today"
     if observed <= 0:
         return "No file changes in the sampled window today"
     if observed == 1:
@@ -2078,7 +2485,9 @@ def _day_headline(coverage: str, observed: int) -> str:
     return f"{observed} half-hours sampled on this machine today"
 
 
-def _paint(coverage: str, observed: int) -> Literal["dim", "pale", "lit", "blank"]:
+def _paint(coverage: str, observed: int) -> Literal["dim", "pale", "lit", "blank", "recovered"]:
+    if coverage == "recovered":
+        return "recovered"
     if coverage == "git-history-only":
         return "pale"
     if coverage == "sampled" and observed > 0:
@@ -2115,27 +2524,39 @@ def cover_days(
         iso = day.isoformat()
         day_start, day_end = _day_bounds(day)
         hits = [window for window in state.file_windows if window.start < day_end and window.end > day_start]
+        live = [window for window in hits if window.kind != "recovered"]
+        recovered_hits = [window for window in hits if window.kind == "recovered"]
         read_at = max((window.end for window in hits), default=None)
-        clipped = []
-        for window in hits:
-            piece = _clip_span(window.start, window.end, day_start, day_end)
-            if piece is not None:
-                clipped.append(piece)
-        intervals = _merge_spans(clipped)
+        live_spans = _clipped_spans(live, day_start, day_end)
+        recovered_spans = _clipped_spans(recovered_hits, day_start, day_end)
+        sampled_seconds = _span_length(live_spans)
+        hole = _uncovered_length(recovered_spans, live_spans)
         bucket = tallies.get(iso) or _empty_tally()
         observed_indexes = tuple(sorted(bucket["obs"]))
         slot_indexes = tuple(sorted(bucket["slots"]))
         observed = len(observed_indexes)
+        demote = hole > sampled_seconds and hole > SCAN_INTERVAL_S
         if observed:
             coverage = "sampled"
+            intervals = live_spans or recovered_spans
         elif bucket["git_slots"]:
             coverage = "git-history-only"
-        elif intervals:
+            intervals = live_spans or recovered_spans
+        elif demote:
+            coverage = "recovered"
+            intervals = recovered_spans
+        elif live:
             coverage = "sampled"
+            intervals = live_spans
+        elif recovered_hits:
+            coverage = "recovered"
+            intervals = recovered_spans
         elif first_day is None or day < first_day:
             coverage = "unknown"
+            intervals = ()
         else:
             coverage = "gap"
+            intervals = ()
         by_slot = {}
         for index, info in sorted(bucket["by_slot"].items()):
             entry: Dict[str, Any] = {
@@ -2151,7 +2572,10 @@ def cover_days(
                         break
             by_slot[str(index)] = entry
         pretty = _pretty(day)
-        label = _day_label(pretty, coverage, observed, intervals, read_at, day_start, day_end)
+        label = _day_label(
+            pretty, coverage, observed, intervals, read_at, day_start, day_end,
+            scanned_earlier=bool(live) and coverage == "recovered",
+        )
         move_label = _move_clause(by_slot)
         if move_label:
             label = f"{label} · {move_label}"
@@ -2199,8 +2623,14 @@ def day_hover(day: DayCoverage, *, agent_lens: bool = False) -> str:
         text = "git history only"
         if day.repos:
             text += " · " + ", ".join(day.repos)
+    elif day.coverage == "sampled":
+        text = "no file changes in the sampled window"
+    elif day.coverage == "recovered":
+        text = "no file changes still on disk"
+    elif day.coverage == "gap":
+        text = "no successful scan"
     else:
-        text = "no data/unknown"
+        text = "not monitored yet"
     if agent_lens and day.agent_slots:
         text += " · agent counter moved"
     return text
@@ -2273,7 +2703,7 @@ def scan_status_text(state: ScanState, timer_enabled: bool) -> str:
 
 
 YEAR_SQUARE_NOTE = (
-    "A filled square is a half-hour with a file change on this machine. "
+    "A filled square is a day with a file change on this machine. "
     "A pale square was sampled and had no file change. "
     "Dim days were not sampled."
 )

@@ -35,10 +35,9 @@ _WATCHED_PARAMS = frozenset({"repo", "root", "roots", "dirpath"})
 
 # These functions open files, and every path they open is Garden-owned.
 # A watched path in one of them is still an error.
+# _read_json, load_ledger, and load_ledger_events are not listed: they have to
+# go through _read_capped (regular file, O_NOFOLLOW, size cap).
 _OWNED_READERS = frozenset({
-    # settings.json, state.json, heatmap.json, notes.json, manifest.json,
-    # and the fixed agents usage directory. Not a watched folder.
-    "_read_json",
     # The state directory itself.
     "_private_dir",
     # State files named by tighten_state_files.
@@ -47,10 +46,8 @@ _OWNED_READERS = frozenset({
     "_write_private",
     # settings, state, heatmap, notes, ledger, and the week note.
     "atomic_replace",
-    # ledger.jsonl
+    # ledger.jsonl. The read goes through _read_capped; this only writes.
     "append_ledger",
-    "load_ledger",
-    "load_ledger_events",
     "cmd_forget.run",
     # scan.lock
     "with_lock",
@@ -319,7 +316,7 @@ def watched_read_findings(source: str) -> list[str]:
     tainted = _tainted_names(funcs)
     findings: list[str] = []
     for func in funcs.values():
-        if func.name == "_read_bounded_regular":
+        if func.name in ("_read_bounded_regular", "_read_capped"):
             continue
         for line, label, path in _direct_reads(func):
             owned_reader = func.name in _OWNED_READERS
@@ -345,3 +342,45 @@ class BoundedReadTests(unittest.TestCase):
             hidden_findings,
             ["load_ledger:2: Path.read_text() must use _read_bounded_regular"],
         )
+
+    def test_state_readers_call_the_nofollow_reader(self):
+        tree = ast.parse(SCAN.read_text(encoding="utf-8"))
+        funcs = _functions(tree)
+        for name in ("_read_json", "load_ledger", "load_ledger_events", "_compact_ledger"):
+            calls = [called for called, _args in funcs[name].calls]
+            self.assertIn("_read_capped", calls, name)
+            self.assertNotIn("read_text", " ".join(calls))
+
+    def test_ledger_and_json_reads_do_not_follow_symlinks(self):
+        import importlib.machinery
+        import importlib.util
+        import json
+        import tempfile
+
+        loader = importlib.machinery.SourceFileLoader("garden_scan_bounds", str(SCAN))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        scan = importlib.util.module_from_spec(spec)
+        loader.exec_module(scan)
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            secret = root / "secret.json"
+            secret.write_text('{"token":"PRIVATE-JSON-TOKEN"}\n', encoding="utf-8")
+            linked = root / "settings.json"
+            linked.symlink_to(secret)
+            self.assertEqual(scan._read_json(linked, {}), {})
+            huge = root / "huge.json"
+            huge.write_bytes(b"{" + b"x" * (scan._JSON_CAP + 8))
+            scan._scan_limits.clear()
+            self.assertEqual(scan._read_json(huge, {"kept": True}), {"kept": True})
+            self.assertIn("state", scan._scan_limits)
+            ledger_secret = root / "ledger-secret.jsonl"
+            ledger_secret.write_text(
+                '{"day":"2026-12-12","subject":"PRIVATE-LEDGER-TOKEN"}\n',
+                encoding="utf-8",
+            )
+            ledger = root / "ledger.jsonl"
+            ledger.symlink_to(ledger_secret)
+            scan.LEDGER_PATH = ledger
+            self.assertEqual(scan.load_ledger(), [])
+            self.assertNotIn("PRIVATE-LEDGER-TOKEN", json.dumps(scan.load_ledger()))
+            self.assertNotIn("PRIVATE-JSON-TOKEN", json.dumps(scan._read_json(linked, {})))

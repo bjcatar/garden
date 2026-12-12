@@ -34,8 +34,28 @@ class InstallTimerTests(unittest.TestCase):
             self.assertTrue((dest / "garden-scan.service").is_file())
             self.assertTrue((dest / "garden-scan.timer").is_file())
             text = (dest / "garden-scan.service").read_text(encoding="utf-8")
-            self.assertIn(f"ExecStart=/usr/bin/python3 {scan.PLUGIN_ROOT}/bin/garden-scan", text)
+            quoted = f'ExecStart=/usr/bin/python3 "{scan.PLUGIN_ROOT}/bin/garden-scan"'
+            self.assertIn(quoted, text)
             self.assertNotIn("%h/.config/omarchy/plugins/bjcatar.garden", text)
+
+    def test_a_failed_stage_does_not_replace_the_live_units(self):
+        orig = scan._write_private
+
+        def flaky(path, text, mode):
+            if path.name == ".garden-scan.timer.garden-tmp":
+                raise OSError("full")
+            return orig(path, text, mode)
+
+        scan._write_private = flaky
+        try:
+            with tempfile.TemporaryDirectory() as raw:
+                dest = Path(raw) / "user"
+                self.assertEqual(scan.install_timer(dest, run_systemctl=False), 1)
+                self.assertFalse((dest / "garden-scan.service").exists())
+                self.assertFalse((dest / "garden-scan.timer").exists())
+                self.assertEqual(list(dest.glob(".*")), [])
+        finally:
+            scan._write_private = orig
 
     def test_install_is_idempotent(self):
         with tempfile.TemporaryDirectory() as raw:
@@ -82,6 +102,42 @@ class InstallTimerTests(unittest.TestCase):
                 self.assertEqual(stat.S_IMODE(dest.stat().st_mode) & 0o022, 0)
         finally:
             os.umask(previous)
+
+    def test_timer_enabled_requires_the_unit_to_be_active(self):
+        answers = {
+            "is-enabled": (0, "enabled\n"),
+            "is-active": (3, "inactive\n"),
+        }
+
+        def run(cmd, **kwargs):
+            code, out = answers[cmd[2]]
+
+            class Result:
+                returncode = code
+                stdout = out
+
+            return Result()
+
+        orig = scan.subprocess.run
+        scan.subprocess.run = run
+        try:
+            self.assertFalse(scan.timer_enabled())
+            answers["is-active"] = (0, "active\n")
+            self.assertTrue(scan.timer_enabled())
+        finally:
+            scan.subprocess.run = orig
+
+    def test_uninstall_reports_systemctl_failure(self):
+        orig = scan._systemctl_user
+        scan._systemctl_user = lambda *args: False
+        try:
+            with tempfile.TemporaryDirectory() as raw:
+                dest = Path(raw) / "user"
+                dest.mkdir()
+                rc = scan.uninstall_timer(dest, run_systemctl=True)
+                self.assertEqual(rc, 1)
+        finally:
+            scan._systemctl_user = orig
 
     def test_install_reports_systemctl_failure(self):
         orig = scan._systemctl_user

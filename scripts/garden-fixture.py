@@ -138,10 +138,18 @@ def fixture_snapshot(today: date | None = None, now: float | None = None) -> dic
     start = today - timedelta(days=YEAR_DAYS)
     window_start = datetime.combine(start, datetime.min.time()).timestamp()
     scanned_at = now - 180
+    runs = []
+    step = 15 * 60
+    stamp = window_start + step
+    while stamp < now:
+        runs.append(stamp)
+        stamp += step
+    runs.append(now)
     state = g.parse_scan_state({
         "firstSampleAt": window_start,
         "fileCursor": now,
         "fileWindows": [[window_start, now]],
+        "scanRuns": runs,
         "okAt": {"files": scanned_at, "git": scanned_at, "agents": None},
         "lastAttempt": {
             "at": scanned_at,

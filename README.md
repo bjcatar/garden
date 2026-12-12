@@ -2,7 +2,7 @@
 
 A private year of coding on this Omarchy machine. A heatmap of sampled half-hours with a file change in folders you watch, plus your own local git commits.
 
-A square is a **half-hour with a file change** in a folder you chose, or a git commit **you** authored (pale tile if git-only). Six commits without a save still add nothing to the headline. A blank day is sampled only when a successful file walk covered that day. Until then, the day stays unmarked.
+A square is a **day with a file change** in a folder you chose, or a git commit **you** authored (pale tile if git-only). Six commits without a save still add nothing to the headline. A blank day is sampled only when a successful file walk covered that day. Until then, the day stays unmarked.
 
 Apple Silicon / arm64 (aarch64) is supported: pure Python and QML, no native binaries.
 
@@ -16,7 +16,7 @@ python3 ~/.config/omarchy/plugins/bjcatar.garden/bin/garden-scan --install-timer
 python3 ~/.config/omarchy/plugins/bjcatar.garden/bin/garden-scan
 ```
 
-Click the sprout on the right of the bar (after Agents). That opens **Year**, then scans once the shell releases its initial keyboard grab. **This week** is one tap away. On **This week**, **Copy Markdown** and the `c` key copy a Markdown week note. The box names the week range, days, projects, and recent commits in that note. Hours stay on the headline. The control reads Copied for a moment. A Garden notification says to paste the note into your notes. The note has a blank Note section to fill in after you paste. Garden does not save a file. **Projects** lists where you left off. **Year** is the heatmap. Click a day for a 48-slot strip and which repos lit each half-hour. Flick left for earlier months. A project shows time ranges. Those ranges overlap, so they are not added into the machine total. Use **Refresh** in the panel if you want another scan right now. **Enable background scan** if the 15-minute timer is off.
+Click the sprout on the right of the bar (after Agents). That opens **Year**, then scans once the shell releases its initial keyboard grab. **This week** is one tap away. On **This week**, **Copy Markdown** and the `c` key copy a Markdown week note. The box names the week range, days, projects, and recent commits in that note. Hours stay on the headline. The control reads Copied for a moment. A Garden notification says to paste the note into your notes. The Note section stays blank until you save one on This week. Copy and the week export include that saved note. Garden does not write the note into a separate file for you. **Projects** lists where you left off. **Year** is the heatmap. Click a day for a 48-slot strip and which repos lit each half-hour. Flick left for earlier months. A project shows time ranges. Those ranges overlap, so they are not added into the machine total. Use **Refresh** in the panel if you want another scan right now. **Enable background scan** if the 15-minute timer is off.
 
 Escape closes the popup, including while editing a folder. Clicking the sprout again or outside the card also closes it. The folder field takes keyboard focus when clicked.
 
@@ -33,6 +33,10 @@ python3 ~/.config/omarchy/plugins/bjcatar.garden/bin/garden-scan --install-timer
 python3 ~/.config/omarchy/plugins/bjcatar.garden/bin/garden-scan
 omarchy-shell shell rescanPlugins
 ```
+
+## Updating
+
+`omarchy plugin update bjcatar.garden` — the Omarchy updater shows a diff and asks before applying.
 
 ## Bar
 
@@ -74,6 +78,8 @@ Default watch: `~/Projects`. Open **Settings** on the panel to add or remove a f
 
 **Sampled half-hours.** The headline counts half-hours with a file change on this PC. Git-only history lights pale tiles and adds nothing to the headline. Settings shows the last successful file walk, and whether the timer unit is enabled.
 
+A slot is a wall-clock half-hour. When daylight saving time repeats an hour, both occurrences share that slot and the events merge. The skipped hour in spring has no slot.
+
 This week names the latest file in a run by its path. Projects name that path on the latest file save. A path is not an agent.
 
 Agent counters do not light a square. Settings can mark a half-hour when an agent counter moved. That marker stays off until you turn it on.
@@ -84,7 +90,7 @@ Agent counters do not light a square. Settings can mark a half-hour when an agen
 |---|---|
 | `~/.local/state/omarchy/garden/heatmap.json` | Derived calendar (widget reads this) |
 | `~/.local/state/omarchy/garden/settings.json` | Roots, mutes, emails |
-| `~/.local/state/omarchy/garden/ledger.jsonl` | File, git, and agent events |
+| `~/.local/state/omarchy/garden/ledger.jsonl` | File, git, and agent events. A scan keeps 365 days and drops older lines. |
 | `~/.local/state/omarchy/garden/state.json` | File-walk windows and the last scan |
 | `~/.local/state/omarchy/garden/notes.json` | Week and day notes you save from the panel |
 | `~/.local/state/omarchy/garden/this-week.md` | Week note from `garden-scan --write-week` |

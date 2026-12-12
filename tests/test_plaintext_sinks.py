@@ -35,6 +35,7 @@ _REPO_OR_PATH_BINDINGS = (
     "fileLabel",
     ".path",
     "scanStatusLine",
+    "modelData.hover",
 )
 _KINDS = (
     "TextEdit",
@@ -270,13 +271,17 @@ class PlainTextSinkTests(unittest.TestCase):
         panel = untrusted_items(ROOT / "Panel.qml")
         self.assertEqual(
             len(panel),
-            16,
+            17,
             "\n".join(f"{line}: {binding[:80]}" for line, _item, binding in panel),
         )
         missing = [
             f"{line}: {binding[:80]}"
             for line, item, binding in panel
             if "textFormat: Text.PlainText" not in _depth1_slice(item.source)
+            and not (
+                "contentItem: Text" in item.source
+                and "textFormat: Text.PlainText" in item.source
+            )
         ]
         self.assertEqual(missing, [])
         for path in _QML:
@@ -298,6 +303,9 @@ class PlainTextSinkTests(unittest.TestCase):
         binding = text_binding(tips[0]) or ""
         for marker in ("repos", "subject", "fileLabel", ".path", ".name", "modelData.line"):
             self.assertNotIn(marker, binding)
+        self.assertIn("modelData.hover", tips[0].source)
+        self.assertIn("contentItem: Text", tips[0].source)
+        self.assertIn("textFormat: Text.PlainText", tips[0].source)
 
     def test_markup_stays_literal_in_panel_lines_and_copy(self):
         events = [
