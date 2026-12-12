@@ -63,6 +63,7 @@ Panel {
   property string panelView: "year"
   property bool weekCopied: false
   property bool resumeCopied: false
+  property string copyKind: ""
   property string selectedProject: ""
   property bool keepYearSelection: false
   property bool popoutSwitchClosing: false
@@ -130,9 +131,12 @@ Panel {
     Quickshell.execDetached(["omarchy-notification-send", "Garden", body, "-g", "󰹢"])
   }
 
-  function pasteToClipboard(markdown) {
+  function pasteToClipboard(markdown, kind) {
+    if (copyProc.running) return
     var omarchyPath = Quickshell.env("OMARCHY_PATH") || "/usr/share/omarchy"
-    Quickshell.execDetached([omarchyPath + "/bin/omarchy-clipboard-paste-text", "--copy-only", markdown])
+    root.copyKind = kind
+    copyProc.command = [omarchyPath + "/bin/omarchy-clipboard-paste-text", "--copy-only", markdown]
+    copyProc.running = true
   }
 
   function copyWeek() {
@@ -142,10 +146,7 @@ Panel {
       root.gardenNotify("This week fills in after a scan.")
       return
     }
-    root.pasteToClipboard(markdown)
-    root.gardenNotify("Week note copied. Paste into your notes.")
-    weekCopied = true
-    weekCopiedTimer.restart()
+    root.pasteToClipboard(markdown, "week")
   }
 
   function copyResume() {
@@ -155,10 +156,7 @@ Panel {
       root.gardenNotify("This week fills in after a scan.")
       return
     }
-    root.pasteToClipboard(markdown)
-    root.gardenNotify("Resume copied. Paste it into an agent.")
-    resumeCopied = true
-    resumeCopiedTimer.restart()
+    root.pasteToClipboard(markdown, "resume")
   }
 
   function weekDayColor(day) {
@@ -703,6 +701,35 @@ Panel {
     running: root.opened
     triggeredOnStart: true
     onTriggered: root.clockMs = Date.now()
+  }
+
+  Process {
+    id: copyProc
+    onExited: function(code) {
+      var kind = root.copyKind
+      root.copyKind = ""
+      if (kind === "week") {
+        if (code === 0) {
+          root.gardenNotify("Week note copied. Paste into your notes.")
+          root.weekCopied = true
+          weekCopiedTimer.restart()
+        } else {
+          root.weekCopied = false
+          root.gardenNotify("Could not copy the week note.")
+        }
+        return
+      }
+      if (kind === "resume") {
+        if (code === 0) {
+          root.gardenNotify("Resume copied. Paste it into an agent.")
+          root.resumeCopied = true
+          resumeCopiedTimer.restart()
+        } else {
+          root.resumeCopied = false
+          root.gardenNotify("Could not copy the resume.")
+        }
+      }
+    }
   }
 
   Process {

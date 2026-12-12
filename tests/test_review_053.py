@@ -64,6 +64,20 @@ class NonUtf8ListingTests(unittest.TestCase):
             self.assertFalse(any(event.get("repo") == scan.repo_label(bad) for event in probe.events))
 
 
+class ClipboardTests(unittest.TestCase):
+    def test_copy_waits_for_the_clipboard_exit_code(self):
+        panel = (ROOT / "Panel.qml").read_text(encoding="utf-8")
+        paste = panel.split("function pasteToClipboard", 1)[1].split("function copyWeek", 1)[0]
+        self.assertNotIn("gardenNotify", paste)
+        self.assertNotIn("execDetached", paste)
+        self.assertIn("copyProc.running = true", paste)
+        exited = panel.split("id: copyProc", 1)[1].split("id: noteProc", 1)[0]
+        copied = exited.find("Week note copied")
+        self.assertGreater(copied, exited.find("code === 0"))
+        self.assertGreater(exited.find("Resume copied"), copied)
+        self.assertIn("Could not copy the week note.", exited)
+
+
 class NoteTargetTests(unittest.TestCase):
     def test_a_focused_note_keeps_the_date_it_was_loaded_for(self):
         panel = (ROOT / "Panel.qml").read_text(encoding="utf-8")
