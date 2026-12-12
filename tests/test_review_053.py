@@ -1,0 +1,62 @@
+"""Behavior for the 0.5.3 review findings."""
+from __future__ import annotations
+
+import importlib.machinery
+import importlib.util
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+BIN = ROOT / "bin"
+sys.path.insert(0, str(BIN))
+import garden_lib as g  # noqa: E402
+
+
+def load_scan(name: str):
+    path = BIN / "garden-scan"
+    loader = importlib.machinery.SourceFileLoader(name, str(path))
+    spec = importlib.util.spec_from_loader(name, loader)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    loader.exec_module(mod)
+    return mod
+
+
+scan = load_scan("garden_scan_053")
+
+
+def git(cwd: Path, *args: str) -> None:
+    subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True, text=True)
+
+
+def init_repo(path: Path) -> Path:
+    path.mkdir(parents=True)
+    git(path, "init", "-b", "main")
+    git(path, "config", "user.email", "me@x.com")
+    git(path, "config", "user.name", "Test")
+    return path
+
+
+class NonUtf8ListingTests(unittest.TestCase):
+    def test_a_latin1_filename_fails_that_repo_only(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            bad = init_repo(root / "bad")
+            good = init_repo(root / "good")
+            fd = os.open(bad / os.fsdecode(b"caf\xe9.py"), os.O_CREAT | os.O_WRONLY, 0o644)
+            os.close(fd)
+            (good / "ok.py").write_text("x\n", encoding="utf-8")
+            settings = {
+                "sources": {"files": True, "git": False, "agents": False},
+                "excludeRepos": [],
+                "roots": [],
+            }
+            probe = scan._file_probe(settings, [bad, good], g.parse_scan_state(None), 0)
+            self.assertIn(scan.repo_label(bad), probe.paths)
+            self.assertNotIn(scan.repo_label(good), probe.paths)
+            self.assertTrue(any(event.get("path") == "ok.py" for event in probe.events))
+            self.assertFalse(any(event.get("repo") == scan.repo_label(bad) for event in probe.events))
