@@ -261,6 +261,29 @@ class PanelSettingsTests(unittest.TestCase):
         self.assertNotIn("FileDialog", panel)
         self.assertNotIn("FolderDialog", panel)
 
+    def test_the_settings_version_comes_from_the_manifest(self):
+        manifest = json.loads((ROOT / "manifest.json").read_text(encoding="utf-8"))
+        version = manifest["version"]
+        self.assertEqual(g.manifest_version(manifest), version)
+        sheet = g.settings_sheet({"roots": []}, [], manifest, home=ROOT)
+        self.assertEqual(sheet["version"], version)
+        panel = (ROOT / "Panel.qml").read_text(encoding="utf-8")
+        settings = panel.split("id: settingsBlock", 1)[1].split('text: "Watching"', 1)[0]
+        self.assertIn('"Garden " + root.sheet.version', settings)
+        self.assertNotIn(version, settings)
+        command = "omarchy plugin update bjcatar.garden"
+        self.assertIn(f'readonly property string updateCommand: "{command}"', panel)
+        self.assertIn("root.updateCommand", settings)
+        self.assertIn('pasteToClipboard(root.updateCommand, "update")', settings)
+        exited = panel.split("id: copyProc", 1)[1].split("id: noteProc", 1)[0]
+        update = exited.split('kind === "update"', 1)[1]
+        self.assertLess(update.find("code === 0"), update.find("Update command copied."))
+        self.assertIn("Could not copy the update command.", update)
+        readme = (ROOT / "README.md").read_text(encoding="utf-8")
+        updating = readme.split("## Updating", 1)[1].split("## ", 1)[0]
+        self.assertIn(command, updating)
+        self.assertIn("shows a diff and asks before applying", updating)
+
     def test_panel_quotes_the_early_year_sentence(self):
         panel = (ROOT / "Panel.qml").read_text(encoding="utf-8")
         sentence = g.year_square_note({})

@@ -64,6 +64,7 @@ Panel {
   property bool weekCopied: false
   property bool resumeCopied: false
   property string copyKind: ""
+  readonly property string updateCommand: "omarchy plugin update bjcatar.garden"
   property string selectedProject: ""
   property bool keepYearSelection: false
   property bool popoutSwitchClosing: false
@@ -732,6 +733,11 @@ Panel {
           root.resumeCopied = false
           root.gardenNotify("Could not copy the resume.")
         }
+        return
+      }
+      if (kind === "update") {
+        if (code === 0) root.gardenNotify("Update command copied.")
+        else root.gardenNotify("Could not copy the update command.")
       }
     }
   }
@@ -1683,6 +1689,30 @@ Panel {
               color: root.dim
               font.family: root.contentFontFamily
               font.pixelSize: Style.font.caption
+            }
+
+            Text {
+              text: root.updateCommand
+              textFormat: Text.PlainText
+              color: root.accent
+              font.family: root.contentFontFamily
+              font.pixelSize: Style.font.caption
+              font.bold: true
+              MouseArea {
+                anchors.fill: parent
+                cursorShape: Qt.PointingHandCursor
+                enabled: !copyProc.running
+                onClicked: root.pasteToClipboard(root.updateCommand, "update")
+              }
+            }
+
+            Text {
+              width: parent.width
+              text: "Works for an install added from git. A manual copy needs reinstalling."
+              color: root.dim
+              font.family: root.contentFontFamily
+              font.pixelSize: Style.font.caption
+              wrapMode: Text.WordWrap
             }
 
             Text {

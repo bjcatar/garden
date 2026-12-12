@@ -34,6 +34,10 @@ python3 ~/.config/omarchy/plugins/bjcatar.garden/bin/garden-scan
 omarchy-shell shell rescanPlugins
 ```
 
+## Updating
+
+`omarchy plugin update bjcatar.garden` — the Omarchy updater shows a diff and asks before applying.
+
 ## Bar
 
 One themed Nerd Font sprout, same slot as Bluetooth. Hover is the sampled half-hours on this machine today. Left-click scans (if it has been more than 30s) and opens the year. Middle-click scans even if the panel is already open.
