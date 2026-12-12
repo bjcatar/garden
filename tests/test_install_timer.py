@@ -37,6 +37,25 @@ class InstallTimerTests(unittest.TestCase):
             self.assertIn(f"ExecStart=/usr/bin/python3 {scan.PLUGIN_ROOT}/bin/garden-scan", text)
             self.assertNotIn("%h/.config/omarchy/plugins/bjcatar.garden", text)
 
+    def test_a_failed_stage_does_not_replace_the_live_units(self):
+        orig = scan._write_private
+
+        def flaky(path, text, mode):
+            if path.name == ".garden-scan.timer.garden-tmp":
+                raise OSError("full")
+            return orig(path, text, mode)
+
+        scan._write_private = flaky
+        try:
+            with tempfile.TemporaryDirectory() as raw:
+                dest = Path(raw) / "user"
+                self.assertEqual(scan.install_timer(dest, run_systemctl=False), 1)
+                self.assertFalse((dest / "garden-scan.service").exists())
+                self.assertFalse((dest / "garden-scan.timer").exists())
+                self.assertEqual(list(dest.glob(".*")), [])
+        finally:
+            scan._write_private = orig
+
     def test_install_is_idempotent(self):
         with tempfile.TemporaryDirectory() as raw:
             dest = Path(raw) / "user"

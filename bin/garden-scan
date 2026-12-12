@@ -1485,6 +1485,7 @@ def install_timer(dest: Optional[Path] = None, run_systemctl: bool = True) -> in
         return 1
     dest_dir = Path(dest) if dest is not None else _default_user_unit_dir()
     _mkdir_mode(dest_dir, 0o755)
+    prepared: List[Tuple[str, str]] = []
     for name in UNIT_FILES:
         body = src / name
         if not body.is_file():
@@ -1493,11 +1494,25 @@ def install_timer(dest: Optional[Path] = None, run_systemctl: bool = True) -> in
         text = body.read_text(encoding="utf-8")
         if name == "garden-scan.service":
             text = text.replace("%h/.config/omarchy/plugins/bjcatar.garden", root_text)
-        try:
-            _write_private(dest_dir / name, text, 0o644)
-        except OSError:
-            print("unit-write-failed", name)
-            return 1
+        prepared.append((name, text))
+    staged: List[Tuple[Path, Path]] = []
+    try:
+        for name, text in prepared:
+            tmp = dest_dir / f".{name}.garden-tmp"
+            _write_private(tmp, text, 0o644)
+            staged.append((tmp, dest_dir / name))
+        for tmp, final in staged:
+            os.replace(tmp, final)
+    except OSError:
+        print("unit-write-failed")
+        return 1
+    finally:
+        for tmp, _final in staged:
+            if tmp.exists():
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
     if run_systemctl:
         if not _systemctl_user("daemon-reload"):
             print("systemctl-failed", "daemon-reload")
