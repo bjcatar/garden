@@ -499,6 +499,8 @@ if (live.date !== "2026-11-28") throw new Error(live.date);
         panel = (ROOT / "Panel.qml").read_text(encoding="utf-8")
         self.assertIn("Heatmap.todayView", panel)
         self.assertIn("if (!todayView.current) return 0", panel)
+        today_binding = panel.split("readonly property var todayView:", 1)[1].split("readonly property string todayIso:", 1)[0]
+        self.assertIn("root.clockMs", today_binding)
 
     def test_popout_switch_clears_hover_suppression(self):
         panel = (ROOT / "Panel.qml").read_text(encoding="utf-8")

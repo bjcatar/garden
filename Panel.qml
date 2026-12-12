@@ -263,7 +263,7 @@ Panel {
   }
 
   readonly property var todayView: {
-    var _ = dataRev
+    var _ = dataRev + root.clockMs
     var scanned = (snapshot.today && snapshot.today.date) ? snapshot.today.date : ""
     var headline = (snapshot.today && snapshot.today.headline) ? snapshot.today.headline : ""
     var rangeEnd = (snapshot.range && snapshot.range.end) ? snapshot.range.end : ""
