@@ -694,7 +694,11 @@ class YearNoteTests(unittest.TestCase):
     def test_no_sample_explains_the_square(self):
         self.assertEqual(g.year_square_note(None), g.YEAR_SQUARE_NOTE)
         self.assertEqual(g.year_square_note({}), g.YEAR_SQUARE_NOTE)
-        self.assertIn("half-hour with a file change on this machine", g.YEAR_SQUARE_NOTE)
+        self.assertIn("day with a file change on this machine", g.YEAR_SQUARE_NOTE)
+        self.assertNotIn("half-hour", g.YEAR_SQUARE_NOTE)
+        panel = (ROOT / "Panel.qml").read_text(encoding="utf-8")
+        self.assertIn("A filled square is a day with a file change on this machine.", panel)
+        self.assertNotIn("filled square is a half-hour", panel)
         self.assertIn("Dim days", g.YEAR_SQUARE_NOTE)
 
     def test_one_sampled_day_still_explains_the_square(self):

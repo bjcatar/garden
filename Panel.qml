@@ -287,7 +287,7 @@ Panel {
     if (typeof note === "string") return note
     var days = snapshot && snapshot.days
     if (!days || Object.keys(days).length === 0)
-      return "A filled square is a half-hour with a file change on this machine. A pale square was sampled and had no file change. Dim days were not sampled."
+      return "A filled square is a day with a file change on this machine. A pale square was sampled and had no file change. Dim days were not sampled."
     return ""
   }
   readonly property var selectedDay: (snapshot.days && selectedDate) ? snapshot.days[selectedDate] : null

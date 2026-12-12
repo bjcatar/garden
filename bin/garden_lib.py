@@ -2277,7 +2277,7 @@ def scan_status_text(state: ScanState, timer_enabled: bool) -> str:
 
 
 YEAR_SQUARE_NOTE = (
-    "A filled square is a half-hour with a file change on this machine. "
+    "A filled square is a day with a file change on this machine. "
     "A pale square was sampled and had no file change. "
     "Dim days were not sampled."
 )

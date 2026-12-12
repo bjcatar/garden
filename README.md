@@ -2,7 +2,7 @@
 
 A private year of coding on this Omarchy machine. A heatmap of sampled half-hours with a file change in folders you watch, plus your own local git commits.
 
-A square is a **half-hour with a file change** in a folder you chose, or a git commit **you** authored (pale tile if git-only). Six commits without a save still add nothing to the headline. A blank day is sampled only when a successful file walk covered that day. Until then, the day stays unmarked.
+A square is a **day with a file change** in a folder you chose, or a git commit **you** authored (pale tile if git-only). Six commits without a save still add nothing to the headline. A blank day is sampled only when a successful file walk covered that day. Until then, the day stays unmarked.
 
 Apple Silicon / arm64 (aarch64) is supported: pure Python and QML, no native binaries.
 
