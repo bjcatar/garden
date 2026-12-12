@@ -164,6 +164,7 @@ Panel {
     var coverage = day.coverage || ""
     if (coverage === "unknown" || coverage === "gap")
       return colorForSlots(0, "unknown")
+    if (coverage === "recovered") return colorForSlots(0, "recovered")
     if ((day.observedSlots || 0) > 0) return colorForSlots(day.observedSlots, "observed")
     if (coverage === "sampled") return colorForSlots(0, "blank")
     if ((day.commits || 0) > 0 || coverage === "git-history-only") return colorForSlots(1, "git-history-only")
@@ -299,6 +300,7 @@ Panel {
 
   function dayOutline(day) {
     if (!day || !day.inRange) return false
+    if (day.paint === "recovered" || day.coverage === "recovered") return true
     if (day.paint === "blank" || day.coverage === "sampled" || day.paint === "pale") return false
     return day.paint === "dim" || day.coverage === "unknown" || day.coverage === "gap"
   }
@@ -306,6 +308,8 @@ Panel {
   function colorForSlots(slots, coverage) {
     if (coverage === "unknown" || coverage === "gap")
       return Qt.rgba(contentForeground.r, contentForeground.g, contentForeground.b, 0.08)
+    if (coverage === "recovered")
+      return Qt.rgba(contentForeground.r, contentForeground.g, contentForeground.b, 0.14)
     if (coverage === "blank")
       return Qt.rgba(contentForeground.r, contentForeground.g, contentForeground.b, 0.22)
     var level = Heatmap.dayLevel(slots)
@@ -1447,6 +1451,8 @@ Panel {
                               if (!modelData.inRange) return "transparent"
                               if (modelData.paint === "pale" || modelData.coverage === "git-history-only")
                                 return root.colorForSlots(modelData.slots || 0, "git-history-only")
+                              if (modelData.paint === "recovered" || modelData.coverage === "recovered")
+                                return root.colorForSlots(0, "recovered")
                               if (modelData.paint === "blank" || (modelData.coverage === "sampled" && !(modelData.observedSlots > 0)))
                                 return root.colorForSlots(0, "blank")
                               if (modelData.paint === "dim" || modelData.coverage === "unknown" || modelData.coverage === "gap")

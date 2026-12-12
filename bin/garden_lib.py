@@ -1697,14 +1697,46 @@ Probe = ProbeOff | ProbeOk | ProbeFailed
 
 @dataclass(frozen=True)
 class FileWindow:
-    """One fully successful file walk, as a half-open unix interval [start, end)."""
+    """One file-walk interval [start, end). recovered is a gap filled in later."""
 
     start: float
     end: float
+    kind: Literal["sampled", "recovered"] = "sampled"
 
     def __post_init__(self) -> None:
         if self.end <= self.start:
             raise ValueError("file window end must be greater than start")
+        if self.kind not in ("sampled", "recovered"):
+            raise ValueError("file window kind")
+
+
+def merge_windows(windows: Sequence[FileWindow]) -> tuple[FileWindow, ...]:
+    """Merge overlapping windows of the same kind. Sampled and recovered stay apart."""
+    buckets: Dict[str, List[tuple[float, float]]] = {"sampled": [], "recovered": []}
+    for window in windows:
+        kind = "recovered" if window.kind == "recovered" else "sampled"
+        buckets[kind].append((window.start, window.end))
+    merged: List[FileWindow] = []
+    for kind, spans in buckets.items():
+        merged.extend(FileWindow(start, end, kind) for start, end in _merge_spans(spans))
+    merged.sort(key=lambda window: (window.start, window.kind))
+    return tuple(merged)
+
+
+def extend_file_windows(
+    windows: Sequence[FileWindow],
+    since: float,
+    now: float,
+    midnight: float,
+) -> tuple[FileWindow, ...]:
+    """A gap before today's midnight is recovered. The walk on the scan day stays sampled."""
+    added = list(windows)
+    if since < midnight:
+        added.append(FileWindow(since, now, "recovered"))
+    live_start = since if since > midnight else midnight
+    if now > live_start:
+        added.append(FileWindow(live_start, now, "sampled"))
+    return merge_windows(added)
 
 
 @dataclass(frozen=True)
@@ -1728,7 +1760,10 @@ class ScanState:
         """state.json object. Omits lastSampleAt and seenGit."""
         payload: dict[str, Any] = {
             "fileCursor": self.file_cursor,
-            "fileWindows": [[window.start, window.end] for window in self.file_windows],
+            "fileWindows": [
+                [window.start, window.end, "recovered"] if window.kind == "recovered" else [window.start, window.end]
+                for window in self.file_windows
+            ],
             "okAt": {
                 "files": self.files_ok_at,
                 "git": self.git_ok_at,
@@ -1770,7 +1805,7 @@ class ScanPlan:
 @dataclass(frozen=True)
 class DayCoverage:
     day: str
-    coverage: Literal["unknown", "gap", "sampled", "git-history-only"]
+    coverage: Literal["unknown", "gap", "sampled", "git-history-only", "recovered"]
     observed_slots: int
     observed_slot_indexes: tuple[int, ...]
     slots: int
@@ -1782,7 +1817,7 @@ class DayCoverage:
     by_slot: dict[str, Any]
     intervals: tuple[tuple[float, float], ...]
     read_at: float | None
-    paint: Literal["dim", "pale", "lit", "blank"]
+    paint: Literal["dim", "pale", "lit", "blank", "recovered"]
     label: str
     headline: str
     agent_slots: tuple[int, ...] = ()
@@ -1863,16 +1898,19 @@ def parse_scan_state(raw: Mapping[str, Any] | None) -> ScanState:
     if cursor < 0:
         cursor = 0
 
-    spans: List[tuple[float, float]] = []
+    parsed_windows: List[FileWindow] = []
     raw_windows = raw.get("fileWindows")
     if isinstance(raw_windows, list):
         for pair in raw_windows:
-            if not isinstance(pair, (list, tuple)) or len(pair) != 2:
+            if not isinstance(pair, (list, tuple)) or len(pair) < 2:
                 continue
             if not _is_num(pair[0]) or not _is_num(pair[1]):
                 continue
-            spans.append((float(pair[0]), float(pair[1])))
-    windows = tuple(FileWindow(start, end) for start, end in _merge_spans(spans))
+            kind = "recovered" if len(pair) > 2 and pair[2] == "recovered" else "sampled"
+            if float(pair[1]) <= float(pair[0]):
+                continue
+            parsed_windows.append(FileWindow(float(pair[0]), float(pair[1]), kind))
+    windows = merge_windows(parsed_windows)
 
     first = raw.get("firstSampleAt")
     first_sample_at = float(first) if _is_num(first) and float(first) > 0 else None
@@ -1991,10 +2029,7 @@ def plan_scan(
         files_ok_at = _forward(files_ok_at, now)
         file_failures = _probe_paths(files)
         if now > since:
-            file_windows = tuple(
-                FileWindow(start, end)
-                for start, end in _merge_spans([*[(w.start, w.end) for w in file_windows], (since, now)])
-            )
+            file_windows = extend_file_windows(file_windows, since, now, midnight)
             file_cursor = now
     elif files_mark == "failed":
         file_failures = _probe_paths(files)
@@ -2135,6 +2170,17 @@ def _day_label(
         and intervals[0][1] == day_end
         and later
     )
+    if coverage == "recovered":
+        spans = ", ".join(_span_text(start, end, day_end) for start, end in intervals)
+        if full_day:
+            label = f"{pretty} · no file changes still on disk · read {_stamp(read_at)}"
+        else:
+            label = f"{pretty} · no file changes still on disk · {spans}"
+            if intervals and intervals[0][0] > day_start:
+                label += f" · before {_ampm(_local_dt(intervals[0][0]))} was not sampled"
+            if later:
+                label += f" · read {_stamp(read_at)}"
+        return label
     if full_day:
         return f"{pretty} · no file changes still on disk · sampled {_stamp(read_at)}"
     noun = "windows" if len(intervals) > 1 else "window"
@@ -2154,6 +2200,8 @@ def _day_headline(coverage: str, observed: int) -> str:
         return "No successful scan today"
     if coverage == "git-history-only":
         return "Git history only today"
+    if coverage == "recovered":
+        return "No file changes still on disk today"
     if observed <= 0:
         return "No file changes in the sampled window today"
     if observed == 1:
@@ -2161,7 +2209,9 @@ def _day_headline(coverage: str, observed: int) -> str:
     return f"{observed} half-hours sampled on this machine today"
 
 
-def _paint(coverage: str, observed: int) -> Literal["dim", "pale", "lit", "blank"]:
+def _paint(coverage: str, observed: int) -> Literal["dim", "pale", "lit", "blank", "recovered"]:
+    if coverage == "recovered":
+        return "recovered"
     if coverage == "git-history-only":
         return "pale"
     if coverage == "sampled" and observed > 0:
@@ -2198,9 +2248,12 @@ def cover_days(
         iso = day.isoformat()
         day_start, day_end = _day_bounds(day)
         hits = [window for window in state.file_windows if window.start < day_end and window.end > day_start]
+        live = [window for window in hits if window.kind != "recovered"]
+        recovered_hits = [window for window in hits if window.kind == "recovered"]
         read_at = max((window.end for window in hits), default=None)
+        chosen = live if live else recovered_hits
         clipped = []
-        for window in hits:
+        for window in chosen:
             piece = _clip_span(window.start, window.end, day_start, day_end)
             if piece is not None:
                 clipped.append(piece)
@@ -2213,8 +2266,10 @@ def cover_days(
             coverage = "sampled"
         elif bucket["git_slots"]:
             coverage = "git-history-only"
-        elif intervals:
+        elif live:
             coverage = "sampled"
+        elif recovered_hits:
+            coverage = "recovered"
         elif first_day is None or day < first_day:
             coverage = "unknown"
         else:
@@ -2284,6 +2339,8 @@ def day_hover(day: DayCoverage, *, agent_lens: bool = False) -> str:
             text += " · " + ", ".join(day.repos)
     elif day.coverage == "sampled":
         text = "no file changes in the sampled window"
+    elif day.coverage == "recovered":
+        text = "no file changes still on disk"
     elif day.coverage == "gap":
         text = "no successful scan"
     else:

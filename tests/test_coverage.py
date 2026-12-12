@@ -69,7 +69,9 @@ class CoverageTests(unittest.TestCase):
             datetime(2026, 10, 21, 0, 0).timestamp(),
         )
         assert wednesday.state.file_windows == (
-            g.FileWindow(datetime(2026, 10, 19, 0, 0).timestamp(), wednesday_9am),
+            g.FileWindow(datetime(2026, 10, 19, 0, 0).timestamp(), monday_6pm),
+            g.FileWindow(monday_6pm, wednesday_9am, "recovered"),
+            g.FileWindow(datetime(2026, 10, 21, 0, 0).timestamp(), wednesday_9am),
         )
         stored = g.parse_scan_state(wednesday.state.to_json())
         assert stored.file_windows == wednesday.state.file_windows
@@ -116,17 +118,22 @@ class CoverageTests(unittest.TestCase):
         assert sunday.coverage == "unknown"
         assert sunday.paint == "dim"
         assert sunday.label == "Sunday, Oct 18, 2026 · not monitored yet"
-        assert tuesday.coverage == "sampled"
+        assert tuesday.coverage == "recovered"
         assert tuesday.observed_slots == 0
-        assert tuesday.paint == "blank"
+        assert tuesday.paint == "recovered"
         assert tuesday.intervals == (
             (datetime(2026, 10, 20, 0, 0).timestamp(), datetime(2026, 10, 21, 0, 0).timestamp()),
         )
         assert tuesday.read_at == wednesday_9am
         assert tuesday.label == (
             "Tuesday, Oct 20, 2026 · no file changes still on disk · "
-            "sampled Wednesday, Oct 21, 2026, 9:00 AM"
+            "read Wednesday, Oct 21, 2026, 9:00 AM"
         )
+        assert g.day_hover(tuesday) == "no file changes still on disk"
+        assert g.day_hover(days["2026-10-21"]) == "no file changes in the sampled window"
+        panel = Path(__file__).resolve().parents[1].joinpath("Panel.qml").read_text(encoding="utf-8")
+        self.assertIn('modelData.coverage === "recovered"', panel)
+        self.assertIn('colorForSlots(0, "recovered")', panel)
         assert days["2026-10-21"].label == (
             "Wednesday, Oct 21, 2026 · no file changes in the sampled window · "
             "12:00 AM to 9:00 AM"
@@ -137,9 +144,9 @@ class CoverageTests(unittest.TestCase):
         assert "observed" not in tuesday.label
         assert "0h" not in tuesday.label
         row = tuesday.as_heatmap_day()
-        assert row["coverage"] == "sampled"
+        assert row["coverage"] == "recovered"
         assert row["observedSlots"] == 0
-        assert row["paint"] == "blank"
+        assert row["paint"] == "recovered"
         assert row["label"] == tuesday.label
         assert "intervals" not in row
         assert row["coverage"] != "observed"
@@ -167,15 +174,17 @@ class CoverageTests(unittest.TestCase):
             wednesday_9am, datetime(2026, 10, 21, 0, 0).timestamp(),
         )
         late = g.cover_days([], caught_up.state, start, end)["2026-10-20"]
-        assert late.coverage == "sampled"
+        assert late.coverage == "recovered"
+        assert late.paint == "recovered"
         assert late.intervals == (
             (tuesday_3pm, datetime(2026, 10, 21, 0, 0).timestamp()),
         )
         assert late.label == (
-            "Tuesday, Oct 20, 2026 · no file changes in the sampled window · "
+            "Tuesday, Oct 20, 2026 · no file changes still on disk · "
             "3:00 PM to midnight · before 3:00 PM was not sampled · "
             "read Wednesday, Oct 21, 2026, 9:00 AM"
         )
+        assert g.day_hover(late) == "no file changes still on disk"
         assert g.cover_days([], caught_up.state, start, end)["2026-10-19"].coverage == "gap"
 
         lit = g.cover_days(
