@@ -9,6 +9,7 @@ import fcntl
 import json
 import os
 import re
+import selectors
 import signal
 import stat
 import subprocess
@@ -51,6 +52,14 @@ _FILE_EVENT_CAP = 2000
 _WORKTREE_CAP = 32
 _LEDGER_BYTE_CAP = 2 * 1024 * 1024
 _JSON_CAP = 8 * 1024 * 1024
+# git log -n 400 with numstat of an ordinary tree. Enforced while the pipe is read.
+_GIT_STDOUT_CAP = 8 * 1024 * 1024
+_GIT_STDERR_CAP = 64 * 1024
+_COMMAND_STDOUT_CAP = 64 * 1024
+_JOURNAL_STDOUT_CAP = 1024 * 1024
+_UNIT_READ_CAP = 64 * 1024
+_REPO_CAP = 1000
+_stream_bytes = {"stdout": 0, "stderr": 0}
 _GIT_ENV_DROP = frozenset({
     "GIT_DIR",
     "GIT_WORK_TREE",
@@ -61,6 +70,14 @@ _GIT_ENV_DROP = frozenset({
     "GIT_ALTERNATE_OBJECT_DIRECTORIES",
     "GIT_CONFIG_PARAMETERS",
     "GIT_CONFIG_COUNT",
+    "GIT_PAGER",
+    "GIT_SSH",
+    "GIT_SSH_COMMAND",
+    "GIT_SSH_VARIANT",
+    "GIT_ASKPASS",
+    "GIT_EDITOR",
+    "GIT_SEQUENCE_EDITOR",
+    "GIT_EXTERNAL_DIFF",
 })
 _trusted_roots: List[Path] = []
 _email_gaps: List[str] = []
@@ -70,6 +87,10 @@ _GIT_OVERRIDES = (
     "core.fsmonitor=",
     "core.hooksPath=/dev/null",
     "log.showSignature=false",
+    "core.pager=",
+    "core.editor=",
+    "core.sshCommand=",
+    "credential.helper=",
 )
 _GIT_BLANK_ENV = "GARDEN_GIT_BLANK"
 _GIT_FALSE_ENV = "GARDEN_GIT_FALSE"
@@ -349,6 +370,16 @@ def _utf8_text(text: str) -> bool:
     return True
 
 
+def _close_streams(proc: subprocess.Popen) -> None:
+    for stream in (proc.stdout, proc.stderr, proc.stdin):
+        if stream is None:
+            continue
+        try:
+            stream.close()
+        except OSError:
+            pass
+
+
 def _kill_group(proc: subprocess.Popen) -> None:
     try:
         os.killpg(proc.pid, signal.SIGKILL)
@@ -357,20 +388,32 @@ def _kill_group(proc: subprocess.Popen) -> None:
             proc.kill()
         except OSError:
             pass
+    _close_streams(proc)
     try:
-        proc.communicate(timeout=5)
+        proc.wait(timeout=5)
     except (subprocess.TimeoutExpired, OSError):
         pass
 
 
-def _run_cmd(cmd: List[str], timeout: int) -> Tuple[Optional[int], str, Optional[str]]:
+def _run_cmd(
+    cmd: List[str],
+    timeout: int,
+    *,
+    stdout_cap: int = _GIT_STDOUT_CAP,
+    stderr_cap: int = _GIT_STDERR_CAP,
+) -> Tuple[Optional[int], str, Optional[str]]:
+    """Read both pipes together, never past the byte caps. Overflow kills the group."""
+    _stream_bytes["stdout"] = 0
+    _stream_bytes["stderr"] = 0
+    if stdout_cap < 1 or stderr_cap < 1:
+        return None, "", "truncated"
     try:
         proc = subprocess.Popen(
             cmd,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            text=True,
-            errors="surrogateescape",
+            stdin=subprocess.DEVNULL,
+            bufsize=0,
             start_new_session=True,
             shell=False,
             env=_git_child_env(),
@@ -379,18 +422,77 @@ def _run_cmd(cmd: List[str], timeout: int) -> Tuple[Optional[int], str, Optional
         return None, "", "missing"
     except OSError:
         return None, "", "os"
+    if proc.stdout is None or proc.stderr is None:
+        _kill_group(proc)
+        return None, "", "os"
+    sel = selectors.DefaultSelector()
+    out = bytearray()
+    failure: Optional[str] = None
     try:
-        stdout, _stderr = proc.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
+        sel.register(proc.stdout, selectors.EVENT_READ, ("stdout", stdout_cap))
+        sel.register(proc.stderr, selectors.EVENT_READ, ("stderr", stderr_cap))
+        deadline = time.monotonic() + timeout
+        while sel.get_map():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                failure = "timeout"
+                break
+            events = sel.select(remaining)
+            if not events:
+                failure = "timeout"
+                break
+            for key, _mask in events:
+                name, cap = key.data
+                room = cap - _stream_bytes[name]
+                if room <= 0:
+                    failure = "truncated"
+                    break
+                try:
+                    chunk = os.read(key.fd, min(65536, room))
+                except OSError:
+                    failure = "truncated"
+                    break
+                if not chunk:
+                    sel.unregister(key.fileobj)
+                    continue
+                _stream_bytes[name] += len(chunk)
+                if name == "stdout":
+                    out.extend(chunk)
+                if _stream_bytes[name] >= cap:
+                    failure = "truncated"
+                    break
+            if failure:
+                break
+        if failure:
+            sel.close()
+            _kill_group(proc)
+            return None, "", failure
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            sel.close()
+            _kill_group(proc)
+            return None, "", "timeout"
+        try:
+            proc.wait(timeout=remaining)
+        except subprocess.TimeoutExpired:
+            sel.close()
+            _kill_group(proc)
+            return None, "", "timeout"
+    except BaseException:
+        sel.close()
         _kill_group(proc)
-        return None, "", "timeout"
+        raise
+    finally:
+        sel.close()
+    try:
+        text = bytes(out).decode("utf-8")
     except UnicodeError:
-        _kill_group(proc)
-        return None, "", "decode"
-    stdout = stdout or ""
-    if not _utf8_text(stdout):
+        _close_streams(proc)
         return proc.returncode, "", "decode"
-    return proc.returncode, stdout, None
+    _close_streams(proc)
+    if not _utf8_text(text):
+        return proc.returncode, "", "decode"
+    return proc.returncode, text, None
 
 
 def _walk_into(parent: Path, name: str) -> bool:
@@ -450,7 +552,10 @@ def _git_run(repo: Optional[Path], args: List[str], timeout: int = GIT_TIMEOUT) 
         failure, extra = _disabled_filter_commands(repo)
         if failure is not None:
             return None, "", failure
-    return _run_cmd(_git_argv(repo, args, extra), timeout)
+    code, stdout, failure = _run_cmd(_git_argv(repo, args, extra), timeout)
+    if failure == "truncated":
+        _note_limit("git")
+    return code, stdout, failure
 
 
 def _git(repo: Optional[Path], args: List[str], timeout: int = GIT_TIMEOUT) -> str:
@@ -655,14 +760,20 @@ def discover_repos(roots: List[str]) -> List[Path]:
     found: List[Path] = []
     seen: Set[str] = set()
     worktrees = 0
+    stopped = False
     _remember_roots(roots)
 
     def add(path: Path) -> None:
+        nonlocal stopped
         try:
             key = str(path.resolve())
         except OSError:
             key = str(path)
         if key in seen:
+            return
+        if len(found) >= _REPO_CAP:
+            _note_limit("repos")
+            stopped = True
             return
         seen.add(key)
         found.append(path)
@@ -678,11 +789,18 @@ def discover_repos(roots: List[str]) -> List[Path]:
         if worktrees >= _WORKTREE_CAP:
             _note_limit("worktrees")
             return
+        before = len(found)
         add(path)
-        worktrees += 1
+        if len(found) > before:
+            worktrees += 1
 
     for root in _trusted_roots:
+        if stopped:
+            break
         for dirpath, dirnames, _files in os.walk(root, followlinks=False):
+            if stopped:
+                dirnames[:] = []
+                break
             rel = Path(dirpath)
             try:
                 depth = len(rel.relative_to(root).parts)
@@ -1049,14 +1167,13 @@ def load_ledger_events(start: date) -> List[Dict[str, Any]]:
 
 
 def _timer_state(query: str, word: str) -> bool:
-    try:
-        result = subprocess.run(
-            ["systemctl", "--user", query, "garden-scan.timer"],
-            capture_output=True, text=True, timeout=8, check=False,
-        )
-    except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
-        return False
-    return result.returncode == 0 and word in (result.stdout or "")
+    code, stdout, failure = _run_cmd(
+        ["systemctl", "--user", query, "garden-scan.timer"],
+        8,
+        stdout_cap=_COMMAND_STDOUT_CAP,
+        stderr_cap=_GIT_STDERR_CAP,
+    )
+    return failure is None and code == 0 and word in stdout
 
 
 def timer_enabled() -> bool:
@@ -1426,13 +1543,15 @@ def _journal_scan_runs(since: float | None) -> List[float]:
     ]
     if since is not None:
         command.extend(["--since", datetime.fromtimestamp(since).strftime("%Y-%m-%d %H:%M:%S")])
-    try:
-        result = subprocess.run(command, capture_output=True, timeout=20, check=False)
-    except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
+    code, stdout, failure = _run_cmd(
+        command,
+        20,
+        stdout_cap=_JOURNAL_STDOUT_CAP,
+        stderr_cap=_GIT_STDERR_CAP,
+    )
+    if failure is not None or code != 0 or not stdout:
         return []
-    if result.returncode != 0 or not result.stdout:
-        return []
-    return list(g.parse_journal_runs(result.stdout.decode("utf-8", errors="replace")))
+    return list(g.parse_journal_runs(stdout))
 
 
 def _compact_ledger(today: date) -> None:
@@ -1825,14 +1944,13 @@ def _default_user_unit_dir() -> Path:
 
 
 def _systemctl_user(*args: str) -> bool:
-    try:
-        result = subprocess.run(
-            ["systemctl", "--user", *args],
-            capture_output=True, text=True, timeout=20, check=False,
-        )
-    except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
-        return False
-    return result.returncode == 0
+    code, _stdout, failure = _run_cmd(
+        ["systemctl", "--user", *args],
+        20,
+        stdout_cap=_COMMAND_STDOUT_CAP,
+        stderr_cap=_GIT_STDERR_CAP,
+    )
+    return failure is None and code == 0
 
 
 def _systemd_quote(text: str) -> str:
@@ -1863,10 +1981,10 @@ def install_timer(dest: Optional[Path] = None, run_systemctl: bool = True) -> in
     quoted_scan = _systemd_quote(root_text + "/bin/garden-scan")
     for name in UNIT_FILES:
         body = src / name
-        if not body.is_file():
+        text, _over = _read_capped(body, _UNIT_READ_CAP)
+        if text is None:
             print("missing-unit", body)
             return 1
-        text = body.read_text(encoding="utf-8")
         if name == "garden-scan.service":
             text = text.replace(
                 "%h/.config/omarchy/plugins/bjcatar.garden/bin/garden-scan",

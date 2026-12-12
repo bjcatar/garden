@@ -521,8 +521,18 @@ class StatePermissionTests(unittest.TestCase):
         class _Done:
             returncode = 1
 
-            def communicate(self, timeout=None):
-                return "", ""
+            def __init__(self):
+                out_r, out_w = os.pipe()
+                err_r, err_w = os.pipe()
+                os.close(out_w)
+                os.close(err_w)
+                self.stdout = os.fdopen(out_r, "rb", buffering=0)
+                self.stderr = os.fdopen(err_r, "rb", buffering=0)
+                self.stdin = None
+                self.pid = 1 << 22
+
+            def wait(self, timeout=None):
+                return self.returncode
 
         def capture(cmd, **kwargs):
             seen["cmd"] = list(cmd)
