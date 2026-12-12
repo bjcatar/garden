@@ -44,6 +44,7 @@ SKIP_DIR_NAMES = {
 }
 MAX_DEPTH = 6
 GIT_TIMEOUT = 12
+_FUTURE_MTIME_SKEW = 120
 _REPO_DIR_NAMES = {"build", "dist", "target", "vendor", "coverage"}
 _GIT_OVERRIDES = (
     "core.fsmonitor=",
@@ -560,7 +561,17 @@ def _contained_repo_file(repo: Path, rel: str) -> Optional[Path]:
     return path
 
 
-def _parse_file_listing(listing: str, repo: Path, since_ts: float) -> List[Dict[str, Any]]:
+def _mtime_kept(mtime: float, since_ts: float, now: float) -> bool:
+    return since_ts <= mtime <= now + _FUTURE_MTIME_SKEW
+
+
+def _parse_file_listing(
+    listing: str,
+    repo: Path,
+    since_ts: float,
+    now: Optional[float] = None,
+) -> List[Dict[str, Any]]:
+    clock = time.time() if now is None else now
     events: List[Dict[str, Any]] = []
     for rel in listing.split("\0"):
         if not rel or _skipped_listing_path(rel):
@@ -576,7 +587,7 @@ def _parse_file_listing(listing: str, repo: Path, since_ts: float) -> List[Dict[
             continue
         if st.st_size > g.MAX_FILE_BYTES:
             continue
-        if st.st_mtime < since_ts:
+        if not _mtime_kept(st.st_mtime, since_ts, clock):
             continue
         day, index = g.timestamp_slot(st.st_mtime)
         events.append({
@@ -601,7 +612,9 @@ def file_events_dir(
     since_ts: float,
     *,
     failures: Optional[List[str]] = None,
+    now: Optional[float] = None,
 ) -> List[Dict[str, Any]]:
+    clock = time.time() if now is None else now
     events: List[Dict[str, Any]] = []
 
     def note(path: str) -> None:
@@ -643,7 +656,7 @@ def file_events_dir(
                 continue
             if st.st_size > g.MAX_FILE_BYTES:
                 continue
-            if st.st_mtime < since_ts:
+            if not _mtime_kept(st.st_mtime, since_ts, clock):
                 continue
             try:
                 rel = str(path.relative_to(root))

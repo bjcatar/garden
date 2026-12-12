@@ -7,7 +7,9 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
+from datetime import datetime, timedelta
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -60,6 +62,23 @@ class NonUtf8ListingTests(unittest.TestCase):
             self.assertNotIn(scan.repo_label(good), probe.paths)
             self.assertTrue(any(event.get("path") == "ok.py" for event in probe.events))
             self.assertFalse(any(event.get("repo") == scan.repo_label(bad) for event in probe.events))
+
+
+class FutureMtimeTests(unittest.TestCase):
+    def test_a_future_mtime_does_not_land_on_tomorrow(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            now = time.time()
+            (root / "now.py").write_text("x\n", encoding="utf-8")
+            later = root / "later.py"
+            later.write_text("y\n", encoding="utf-8")
+            os.utime(later, (now + 86400, now + 86400))
+            walked = scan.file_events_dir(root, 0, now=now)
+            listed = scan._parse_file_listing("now.py\0later.py\0", root, 0, now)
+            tomorrow = (datetime.fromtimestamp(now) + timedelta(days=1)).date().isoformat()
+            for events in (walked, listed):
+                self.assertEqual(sorted(event["path"] for event in events), ["now.py"])
+                self.assertNotIn(tomorrow, {event["day"] for event in events})
 
 
 class ShortWriteTests(unittest.TestCase):
