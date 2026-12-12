@@ -149,14 +149,12 @@ class ForeignGitTests(unittest.TestCase):
             commit_file(repo, "a.py", "FOREIGN-SUBJECT-TOKEN")
             git_dir = repo / ".git"
             st = git_dir.lstat()
-            chowned = False
-            try:
-                other = pwd.getpwnam("nobody")
-                if other.pw_uid != os.getuid():
-                    os.chown(git_dir, other.pw_uid, other.pw_gid)
-                    chowned = True
-            except (KeyError, PermissionError, OSError):
-                chowned = False
+            other = pwd.getpwnam("nobody")
+            chown = subprocess.run(
+                ["sudo", "-n", "chown", f"{other.pw_uid}:{other.pw_gid}", str(git_dir)],
+                capture_output=True, text=True, check=False,
+            )
+            chowned = chown.returncode == 0 and git_dir.lstat().st_uid == other.pw_uid
             saved_uid = os.getuid
             if not chowned:
                 os.getuid = lambda: st.st_uid + 1
@@ -176,7 +174,10 @@ class ForeignGitTests(unittest.TestCase):
                 unwatch(saved)
                 os.getuid = saved_uid
                 if chowned:
-                    os.chown(git_dir, st.st_uid, st.st_gid)
+                    subprocess.run(
+                        ["sudo", "-n", "chown", f"{st.st_uid}:{st.st_gid}", str(git_dir)],
+                        check=False,
+                    )
             if chowned:
                 self.assertIn("FOREIGN-SUBJECT-TOKEN", visible.stdout)
             self.assertEqual(found, [])
