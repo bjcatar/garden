@@ -1142,6 +1142,13 @@ def summarize_activity(
 
     days_active = sum(1 for day in days_out if day["observedSlots"] > 0)
     machine_hours = hours_active(len(observed))
+    coverage_counts: Dict[str, int] = {}
+    for day in days_out:
+        if day.get("future"):
+            continue
+        label = day.get("coverage")
+        if isinstance(label, str) and label:
+            coverage_counts[label] = coverage_counts.get(label, 0) + 1
 
     def week_note(report: Dict[str, Any]) -> str:
         blocks = [
@@ -1159,6 +1166,10 @@ def summarize_activity(
             else:
                 day_lines.append(f"{day['weekday']} {day['date']}.")
         blocks.append("\n".join(day_lines))
+        counts = report.get("coverage")
+        if isinstance(counts, dict) and counts:
+            bits = [f"{counts[key]} {key}" for key in sorted(counts)]
+            blocks.append("Coverage: " + ", ".join(bits))
         if report["spans"]:
             blocks.append("## Windows")
             blocks.append("\n".join(span["line"] for span in report["spans"]))
@@ -1207,6 +1218,8 @@ def summarize_activity(
         "projects": week_projects,
         "recentCommits": recent,
     }
+    if coverage_counts:
+        week["coverage"] = coverage_counts
     week["markdown"] = week_note(week)
     week["copyHint"] = week_copy_hint(week)
     week["resume"] = resume_markdown(week)
@@ -1381,6 +1394,9 @@ def week_summary(week: Mapping[str, Any]) -> Dict[str, Any]:
     ]
     if commits:
         summary["recentCommits"] = commits
+    counts = week.get("coverage")
+    if isinstance(counts, dict) and counts:
+        summary["coverage"] = {str(key): int(counts[key]) for key in sorted(counts)}
     return summary
 
 

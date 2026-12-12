@@ -64,6 +64,18 @@ class NonUtf8ListingTests(unittest.TestCase):
             self.assertFalse(any(event.get("repo") == scan.repo_label(bad) for event in probe.events))
 
 
+class WeekCoverageTests(unittest.TestCase):
+    def test_the_summary_and_markdown_count_coverage(self):
+        events = [{"type": "file", "day": "2026-10-24", "slot": 10, "repo": "garden", "path": "a.py"}]
+        coverage = {"2026-10-24": "sampled", "2026-10-23": "gap"}
+        week = g.summarize_activity(events, date(2026, 10, 24), coverage)["week"]
+        self.assertEqual(g.week_summary(week)["coverage"], {"gap": 1, "sampled": 1})
+        self.assertIn("Coverage: 1 gap, 1 sampled", week["markdown"])
+        quiet = g.summarize_activity([], date(2026, 10, 24))["week"]
+        self.assertNotIn("coverage", g.week_summary(quiet))
+        self.assertNotIn("Coverage:", quiet["markdown"])
+
+
 class IgnoreSubjectReadTests(unittest.TestCase):
     def test_a_stored_commit_is_filtered_when_it_is_read(self):
         events = [
