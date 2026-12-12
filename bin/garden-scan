@@ -1507,16 +1507,20 @@ def install_timer(dest: Optional[Path] = None, run_systemctl: bool = True) -> in
 
 def uninstall_timer(dest: Optional[Path] = None, run_systemctl: bool = True) -> int:
     dest_dir = Path(dest) if dest is not None else _default_user_unit_dir()
-    if run_systemctl:
-        _systemctl_user("disable", "--now", "garden-scan.timer")
+    failed = False
+    if run_systemctl and not _systemctl_user("disable", "--now", "garden-scan.timer"):
+        failed = True
     for name in UNIT_FILES:
         path = dest_dir / name
         try:
             path.unlink()
         except FileNotFoundError:
             pass
-    if run_systemctl:
-        _systemctl_user("daemon-reload")
+    if run_systemctl and not _systemctl_user("daemon-reload"):
+        failed = True
+    if failed:
+        print("systemctl-failed")
+        return 1
     print("ok")
     return 0
 

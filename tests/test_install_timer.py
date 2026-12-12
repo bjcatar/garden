@@ -83,6 +83,18 @@ class InstallTimerTests(unittest.TestCase):
         finally:
             os.umask(previous)
 
+    def test_uninstall_reports_systemctl_failure(self):
+        orig = scan._systemctl_user
+        scan._systemctl_user = lambda *args: False
+        try:
+            with tempfile.TemporaryDirectory() as raw:
+                dest = Path(raw) / "user"
+                dest.mkdir()
+                rc = scan.uninstall_timer(dest, run_systemctl=True)
+                self.assertEqual(rc, 1)
+        finally:
+            scan._systemctl_user = orig
+
     def test_install_reports_systemctl_failure(self):
         orig = scan._systemctl_user
         scan._systemctl_user = lambda *args: False
