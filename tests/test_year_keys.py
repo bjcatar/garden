@@ -67,3 +67,11 @@ class YearKeyTests(unittest.TestCase):
         self.assertIn("h/left and l/right change week", panel)
         self.assertIn("k/up and j/down change day", panel)
         self.assertIn("k/up and j/down change project", panel)
+        keys = panel.split("onTextKey:", 1)[1].split("Flickable", 1)[0]
+        self.assertIn('t === "1"', keys)
+        self.assertIn('root.panelView = "year"', keys)
+        self.assertIn('t === "2"', keys)
+        self.assertIn('root.panelView = "week"', keys)
+        self.assertIn('t === "3"', keys)
+        self.assertIn('root.panelView = "projects"', keys)
+        self.assertIn("1 year, 2 this week, 3 projects", panel)

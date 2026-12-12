@@ -400,6 +400,8 @@ Panel {
       bits.push("left and right change view")
     if (!root.settingsOpen && root.panelView === "week")
       bits.push("c copy week")
+    if (!root.settingsOpen)
+      bits.push("1 year, 2 this week, 3 projects")
     bits.push("r or Enter refresh")
     bits.push("Tab panels")
     return bits.join(" · ")
@@ -767,6 +769,9 @@ Panel {
       onTextKey: function(t) {
         if (t === "r" || t === "R") root.refresh()
         else if ((t === "c" || t === "C") && root.panelView === "week" && !root.settingsOpen) root.copyWeek()
+        else if (!root.settingsOpen && t === "1") root.panelView = "year"
+        else if (!root.settingsOpen && t === "2") root.panelView = "week"
+        else if (!root.settingsOpen && t === "3") root.panelView = "projects"
       }
 
       Flickable {
